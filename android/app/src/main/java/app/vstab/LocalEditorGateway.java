@@ -27,6 +27,8 @@ final class LocalEditorGateway implements Closeable {
     private static final int MAX_CONNECTIONS = 24;
     private final ServerSocket listener;
     private final String secret;
+    private final int handshakeTimeoutMs;
+    private final int httpIdleTimeoutMs;
     private final Semaphore slots = new Semaphore(MAX_CONNECTIONS);
     private final Set<Relay> active = ConcurrentHashMap.newKeySet();
     private final ExecutorService workers = Executors.newCachedThreadPool(task -> {
@@ -38,7 +40,14 @@ final class LocalEditorGateway implements Closeable {
     private volatile int backendTcpPort;
 
     LocalEditorGateway(int preferredPort, String secret) throws IOException {
+        this(preferredPort, secret, 10000, 120000);
+    }
+
+    LocalEditorGateway(int preferredPort, String secret, int handshakeTimeoutMs, int httpIdleTimeoutMs) throws IOException {
+        if (handshakeTimeoutMs < 1 || httpIdleTimeoutMs < 1) throw new IllegalArgumentException("Timeouts must be positive.");
         this.secret = secret;
+        this.handshakeTimeoutMs = handshakeTimeoutMs;
+        this.httpIdleTimeoutMs = httpIdleTimeoutMs;
         ServerSocket chosen = new ServerSocket();
         try { chosen.bind(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), preferredPort), MAX_CONNECTIONS); }
         catch (IOException occupied) {
@@ -78,16 +87,17 @@ final class LocalEditorGateway implements Closeable {
     private final class Relay implements Closeable {
         private final Socket client;
         private final AtomicBoolean ended = new AtomicBoolean();
-        private LocalSocket target;
-        private Socket tcpTarget;
+        private volatile LocalSocket target;
+        private volatile Socket tcpTarget;
         Relay(Socket client) { this.client = client; }
 
         void run() {
             try {
                 client.setTcpNoDelay(true);
-                client.setSoTimeout(10000);
+                client.setSoTimeout(handshakeTimeoutMs);
                 byte[] header = readHeader(client.getInputStream());
                 if (!authenticated(header)) { reject(client, 403, "Forbidden"); return; }
+                boolean websocket = websocketRequest(header);
                 String destination = backend;
                 int tcpPort = backendTcpPort;
                 if (destination == null && tcpPort == 0) { reject(client, 503, "Service Unavailable"); return; }
@@ -95,18 +105,29 @@ final class LocalEditorGateway implements Closeable {
                 final OutputStream request;
                 if (tcpPort != 0) {
                     tcpTarget = new Socket();
-                    tcpTarget.connect(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), tcpPort), 10000);
-                    tcpTarget.setTcpNoDelay(true); tcpTarget.setSoTimeout(120000);
+                    tcpTarget.connect(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), tcpPort), handshakeTimeoutMs);
+                    tcpTarget.setTcpNoDelay(true); tcpTarget.setSoTimeout(websocket ? handshakeTimeoutMs : httpIdleTimeoutMs);
                     response = tcpTarget.getInputStream(); request = tcpTarget.getOutputStream();
                 } else {
                     target = new LocalSocket();
                     target.connect(new LocalSocketAddress(destination, LocalSocketAddress.Namespace.FILESYSTEM));
-                    target.setSoTimeout(120000);
+                    target.setSoTimeout(websocket ? handshakeTimeoutMs : httpIdleTimeoutMs);
                     response = target.getInputStream(); request = target.getOutputStream();
                 }
-                client.setSoTimeout(120000);
+                client.setSoTimeout(httpIdleTimeoutMs);
                 request.write(header);
                 request.flush();
+                if (websocket) {
+                    // An idle upgraded connection is normal. Keep the handshake bounded,
+                    // then remove HTTP read deadlines only after the backend accepts it.
+                    byte[] responseHeader = readHeader(response);
+                    int timeout = websocketResponse(responseHeader) ? 0 : httpIdleTimeoutMs;
+                    client.setSoTimeout(timeout);
+                    if (tcpTarget != null) tcpTarget.setSoTimeout(timeout);
+                    else target.setSoTimeout(timeout);
+                    client.getOutputStream().write(responseHeader);
+                    client.getOutputStream().flush();
+                }
                 workers.execute(() -> {
                     try { pump(response, client.getOutputStream()); }
                     catch (IOException ignored) { }
@@ -139,6 +160,28 @@ final class LocalEditorGateway implements Closeable {
                     return MessageDigest.isEqual(trimmed.substring(equals + 1).getBytes(StandardCharsets.US_ASCII), secret.getBytes(StandardCharsets.US_ASCII));
                 }
             }
+        }
+        return false;
+    }
+
+    private static boolean websocketRequest(byte[] header) {
+        String first = new String(header, StandardCharsets.ISO_8859_1).split("\r\n", 2)[0];
+        return first.matches("GET [^ \\r\\n]+ HTTP/1\\.1")
+                && headerToken(header, "Connection", "upgrade") && headerToken(header, "Upgrade", "websocket");
+    }
+
+    private static boolean websocketResponse(byte[] header) {
+        String first = new String(header, StandardCharsets.ISO_8859_1).split("\r\n", 2)[0];
+        return first.matches("HTTP/1\\.1 101(?: .*)?")
+                && headerToken(header, "Connection", "upgrade") && headerToken(header, "Upgrade", "websocket");
+    }
+
+    private static boolean headerToken(byte[] header, String name, String token) {
+        for (String line : new String(header, StandardCharsets.ISO_8859_1).split("\r\n")) {
+            int colon = line.indexOf(':');
+            if (colon < 1 || !line.substring(0, colon).equalsIgnoreCase(name)) continue;
+            for (String value : line.substring(colon + 1).split(","))
+                if (value.trim().equalsIgnoreCase(token)) return true;
         }
         return false;
     }

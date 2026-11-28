@@ -415,6 +415,206 @@ index 37cbeefd..931ac9af 100644
  		readonly serviceUrl: string;
  		readonly controlUrl: string;
  		readonly extensionUrlTemplate: string;
+diff --git a/src/vs/base/node/zip.ts b/src/vs/base/node/zip.ts
+index f214e09a..8dcaa958 100644
+--- a/src/vs/base/node/zip.ts
++++ b/src/vs/base/node/zip.ts
+@@ -3,10 +3,11 @@
+  *  Licensed under the MIT License. See License.txt in the project root for license information.
+  *--------------------------------------------------------------------------------------------*/
+ 
+-import { createWriteStream, WriteStream, promises } from 'fs';
++import { createWriteStream, WriteStream, promises, constants } from 'fs';
++import { spawn } from 'child_process';
+ import type { FileHandle } from 'fs/promises';
+ import { Readable, Transform } from 'stream';
+-import { createCancelablePromise, Sequencer } from '../common/async.js';
++import { createCancelablePromise, Sequencer, Limiter } from '../common/async.js';
+ import { CancellationToken } from '../common/cancellation.js';
+ import { CancellationError } from '../common/errors.js';
+ import * as path from '../common/path.js';
+@@ -387,7 +388,180 @@ export async function zip(zipPath: string, files: IFile[], options?: IZipOptions
+ 		await Promise.all([...sourcesClosed, outputClosed]);
+ 	}
+ }
+-export function extract(zipPath: string, targetPath: string, options: IExtractOptions = {}, token: CancellationToken): Promise<void> {
++// The native path is deliberately limited to ordinary Linux VSIX archives. All
++// other archive/options/target profiles retain the existing streaming extractor.
++async function tryNativeExtract(zipPath: string, targetPath: string, options: IExtractOptions, token: CancellationToken): Promise<boolean> {
++	if (process.platform !== 'linux' || !['extension', 'extension/'].includes(options.sourcePath ?? '') || Object.keys(options).some(key => key !== 'sourcePath' && key !== 'overwrite')) {
++		return false;
++	}
++	const target = path.resolve(targetPath), parent = path.dirname(target);
++	let archive: FileHandle | undefined;
++	let quarantine: string | undefined;
++	let originalTarget: Awaited<ReturnType<typeof promises.lstat>> | undefined;
++	try {
++		try {
++			await promises.access('/usr/bin/unzip', constants.X_OK);
++			const parentStat = await promises.lstat(parent);
++			if (!parentStat.isDirectory() || parentStat.isSymbolicLink() || parentStat.uid !== process.getuid?.() || (parentStat.mode & 0o022) || await promises.realpath(parent) !== parent) { return false; }
++			try {
++				originalTarget = await promises.lstat(target);
++				if (!originalTarget.isDirectory() || originalTarget.isSymbolicLink() || originalTarget.uid !== process.getuid?.() || (originalTarget.mode & 0o077) || (await promises.readdir(target)).length || !options.overwrite) { return false; }
++			} catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') { throw error; } }
++			archive = await promises.open(zipPath, 'r');
++		} catch { return false; }
++		const initialArchive = await archive.stat();
++		if (!initialArchive.isFile()) { return false; }
++		const { open } = await import('yauzl');
++		const files = new Map<string, { size: number; mode: number }>();
++		const directories = new Set<string>();
++		const entries = new Set<string>();
++		const extractionUmask = process.umask();
++		const defaultDirectoryMode = 0o777 & ~extractionUmask;
++		let zipfile: ZipFile | undefined;
++		let supported = true;
++		let nameBytes = 0, directoryNameBytes = 0;
++		const safeName = (name: string) => name.length <= 1024 && /^[\x20-\x7e]+$/.test(name) && !/[\\:]/.test(name) && !name.startsWith('/') && name.replace(/\/$/, '').split('/').every(part => part !== '' && part !== '.' && part !== '..' && part.length <= 255);
++		const safeExtras = (extra: Buffer) => {
++			for (let at = 0; at < extra.length;) {
++				if (at + 4 > extra.length || extra.readUInt16LE(at) !== 0x5455) { return false; }
++				at += 4 + extra.readUInt16LE(at + 2);
++				if (at > extra.length) { return false; }
++			}
++			return true;
++		};
++		try {
++			zipfile = await new Promise<ZipFile>((resolve, reject) => open(`/proc/self/fd/${archive!.fd}`, { autoClose: false, lazyEntries: true, strictFileNames: true }, (error, file) => error ? reject(error) : resolve(assertReturnsDefined(file))));
++			if (zipfile.entryCount > 20_000) { return false; }
++			const headerBatch: Entry[] = [];
++			const checkHeaders = async () => {
++				const batch = headerBatch.splice(0);
++				await Promise.all(batch.map(async entry => {
++					const header = Buffer.alloc(30);
++					const first = await archive!.read(header, 0, 30, entry.relativeOffsetOfLocalHeader);
++					const nameLength = header.readUInt16LE(26), extraLength = header.readUInt16LE(28);
++					if (first.bytesRead !== 30 || nameLength > 1024 || extraLength > 4096) { supported = false; return; }
++					const variable = Buffer.alloc(nameLength + extraLength);
++					const second = await archive!.read(variable, 0, variable.length, entry.relativeOffsetOfLocalHeader + 30);
++					if (second.bytesRead !== variable.length || header.readUInt32LE(0) !== 0x04034b50 || header.readUInt16LE(6) !== entry.generalPurposeBitFlag || header.readUInt16LE(8) !== entry.compressionMethod || !variable.subarray(0, nameLength).equals(Buffer.from(entry.fileName, 'ascii')) || !safeExtras(variable.subarray(nameLength))) { supported = false; }
++				}));
++			};
++			await new Promise<void>((resolve, reject) => {
++				zipfile!.once('error', reject);
++				zipfile!.once('end', () => { void checkHeaders().then(resolve, reject); });
++				zipfile!.on('entry', (entry: Entry) => {
++					void (async () => {
++						if (token.isCancellationRequested) { throw new CancellationError(); }
++						const name = entry.fileName, directory = name.endsWith('/'), normalized = name.replace(/\/$/, '');
++						const attr = entry.externalFileAttributes >>> 16, type = attr & 0o170000;
++						nameBytes += name.length;
++						if (nameBytes > 2 * 1024 * 1024) { supported = false; }
++						if (!safeName(name) || entries.has(normalized) || entry.isEncrypted() || (entry.generalPurposeBitFlag & ~0x080e) || ![0, 8].includes(entry.compressionMethod) || (attr & 0o7000) || (type !== 0 && type !== (directory ? 0o040000 : 0o100000)) || entry.extraFields.some(field => field.id !== 0x5455) || (directory && (modeFromEntry(entry) & 0o777 & ~extractionUmask) !== defaultDirectoryMode) || (!directory && directories.has(normalized))) { supported = false; }
++						if (normalized.startsWith('extension') && normalized !== 'extension' && !normalized.startsWith('extension/') && !['extension.vsixmanifest', 'extension.signature.p7s'].includes(normalized)) { supported = false; }
++						if (normalized === 'extension' && !directory) { supported = false; }
++						if (normalized !== 'extension' && !normalized.startsWith('extension/') && (directory || !['[Content_Types].xml', 'extension.vsixmanifest', 'extension.signature.p7s'].includes(normalized) || entry.uncompressedSize > 1024 * 1024)) { supported = false; }
++						for (let at = normalized.lastIndexOf('/'); at > 0; at = normalized.lastIndexOf('/', at - 1)) {
++							const prefix = normalized.slice(0, at);
++							if (files.has(prefix)) { supported = false; }
++							if (!directories.has(prefix)) { directoryNameBytes += prefix.length; }
++							directories.add(prefix);
++						}
++						if (directoryNameBytes > 1024 * 1024) { supported = false; }
++						entries.add(normalized);
++						if (directory) { directories.add(normalized); }
++						else { files.set(normalized, { size: entry.uncompressedSize, mode: modeFromEntry(entry) & 0o777 & ~extractionUmask }); }
++						if (!supported) { resolve(); return; }
++						// Bounded parallel reads avoid serial per-entry filesystem round trips.
++						headerBatch.push(entry);
++						if (headerBatch.length === 32) { await checkHeaders(); }
++						if (!supported) { resolve(); return; }
++						zipfile!.readEntry();
++					})().catch(reject);
++				});
++				zipfile!.readEntry();
++			});
++		} catch (error) {
++			if (token.isCancellationRequested) { throw new CancellationError(); }
++			return false;
++		} finally { zipfile?.close(); }
++		if (!supported || !directories.has('extension')) { return false; }
++		if (options.sourcePath === 'extension' && ['extension.vsixmanifest', 'extension.signature.p7s'].some(name => directories.has(name) || files.has(name) && (files.has(`extension/${name.slice(9)}`) || directories.has(`extension/${name.slice(9)}`)))) { return false; }
++		if (token.isCancellationRequested) { throw new CancellationError(); }
++		quarantine = await promises.mkdtemp(path.join(parent, '.vscode-unzip-'));
++		const env = { ...process.env };
++		for (const key of ['UNZIP', 'UNZIPOPT', 'ZIPINFO', 'ZIPINFOOPT']) { delete env[key]; }
++		await new Promise<void>((resolve, reject) => {
++			// Passing the already validated descriptor prevents a pathname replacement
++			// between preflight and extraction. Only this OS extractor is executed.
++			const child = spawn('/usr/bin/unzip', ['-q', '/proc/self/fd/3'], { cwd: quarantine, env, stdio: ['ignore', 'ignore', 'pipe', archive!.fd] });
++			let stderr = '', killTimer: ReturnType<typeof setTimeout> | undefined;
++			const listener = token.onCancellationRequested(() => {
++				child.kill('SIGTERM');
++				killTimer = setTimeout(() => child.kill('SIGKILL'), 2000);
++				killTimer.unref();
++			});
++			child.stderr?.on('data', chunk => { if (stderr.length < 8192) { stderr += chunk.toString().slice(0, 8192 - stderr.length); } });
++			child.once('error', reject);
++			child.once('close', code => {
++				listener.dispose();
++				if (killTimer) { clearTimeout(killTimer); }
++				if (token.isCancellationRequested) { reject(new CancellationError()); }
++				else if (code !== 0) { reject(new Error(`Native ZIP extraction failed (${code}): ${stderr.trim()}`)); }
++				else { resolve(); }
++			});
++			if (token.isCancellationRequested) { child.kill('SIGTERM'); }
++		});
++		const afterArchive = await archive.stat();
++		if (initialArchive.size !== afterArchive.size || initialArchive.mtimeMs !== afterArchive.mtimeMs || initialArchive.ctimeMs !== afterArchive.ctimeMs) { throw new Error('ZIP changed during extraction'); }
++		let foundFiles = 0;
++		const io = new Limiter<void>(32);
++		const verify = async (directory: string, relative = ''): Promise<void> => {
++			const children = await promises.readdir(directory, { withFileTypes: true });
++			for (let at = 0; at < children.length; at += 32) {
++				await Promise.all(children.slice(at, at + 32).map(async entry => {
++					const name = relative ? `${relative}/${entry.name}` : entry.name;
++					const absolute = path.join(directory, entry.name);
++					let childDirectory = false;
++					await io.queue(async () => {
++						const stat = await promises.lstat(absolute);
++						if (stat.isSymbolicLink()) { throw new Error('Unexpected ZIP symbolic link'); }
++						if (stat.isDirectory() && directories.has(name)) {
++							if ((stat.mode & 0o777) !== defaultDirectoryMode) { await promises.chmod(absolute, defaultDirectoryMode); }
++							childDirectory = true;
++						} else {
++							const expected = files.get(name);
++							if (!stat.isFile() || !expected || stat.size !== expected.size) { throw new Error('Unexpected ZIP output'); }
++							if ((stat.mode & 0o777) !== expected.mode) { await promises.chmod(absolute, expected.mode); }
++							foundFiles++;
++						}
++					});
++					if (childDirectory) { await verify(absolute, name); }
++				}));
++			}
++		};
++		try { await verify(quarantine); } finally { io.dispose(); }
++		if (foundFiles !== files.size) { throw new Error('Incomplete native ZIP extraction'); }
++		const selected = path.join(quarantine, 'extension');
++		if (options.sourcePath === 'extension') {
++			// Preserve the existing bare-prefix mapping for standard VSIX metadata.
++			for (const name of ['extension.vsixmanifest', 'extension.signature.p7s']) {
++				if (files.has(name)) { await promises.rename(path.join(quarantine, name), path.join(selected, name.slice('extension'.length))); }
++			}
++		}
++		if (token.isCancellationRequested) { throw new CancellationError(); }
++		try {
++			const current = await promises.lstat(target);
++			if (!originalTarget || current.ino !== originalTarget.ino || current.dev !== originalTarget.dev || !current.isDirectory() || (await promises.readdir(target)).length) { throw new Error('ZIP target changed during extraction'); }
++		} catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT' || originalTarget) { throw error; } }
++		await promises.rename(selected, target);
++		return true;
++	} finally {
++		await archive?.close();
++		if (quarantine) { await promises.rm(quarantine, { recursive: true, force: true }); }
++	}
++}
++
++export async function extract(zipPath: string, targetPath: string, options: IExtractOptions = {}, token: CancellationToken): Promise<void> {
++	if (await tryNativeExtract(zipPath, targetPath, options, token)) { return; }
+ 	const sourcePathRegex = new RegExp(options.sourcePath ? `^${options.sourcePath}` : '');
+ 
+ 	let promise = openZip(zipPath, true);
 diff --git a/src/vs/base/parts/ipc/common/ipc.net.ts b/src/vs/base/parts/ipc/common/ipc.net.ts
 index 8dd6b35a..424d0247 100644
 --- a/src/vs/base/parts/ipc/common/ipc.net.ts
@@ -925,6 +1125,160 @@ index ca6361ff..1a06d112 100644
  		RemoteAuthorities.set(authority, host, port);
  		this._cache.set(authority, result);
  		this._onDidChangeConnectionData.fire();
+diff --git a/src/vs/platform/remote/common/remoteAgentConnection.ts b/src/vs/platform/remote/common/remoteAgentConnection.ts
+index f182f389..eddfd1f0 100644
+--- a/src/vs/platform/remote/common/remoteAgentConnection.ts
++++ b/src/vs/platform/remote/common/remoteAgentConnection.ts
+@@ -378,6 +378,8 @@ async function doConnectRemoteAgentTunnel(options: ISimpleConnectionOptions, sta
+ }
+ 
+ export interface IConnectionOptions<T extends RemoteConnection = RemoteConnection> {
++	/** An application-owned local process uses socket closure, not remote-network latency, for liveness. */
++	readonly transportKind?: 'remote' | 'localProcess';
+ 	commit: string | undefined;
+ 	quality: string | undefined;
+ 	addressProvider: IAddressProvider<T>;
+@@ -605,11 +607,16 @@ export abstract class PersistentConnection extends Disposable {
+ 			}
+ 			this._beginReconnecting();
+ 		}));
+-		this._register(protocol.onSocketTimeout((e) => {
+-			const logPrefix = commonLogPrefix(this._connectionType, this.reconnectionToken, true);
+-			this._options.logService.info(`${logPrefix} received socket timeout event (reason: ${e.reason}, unacknowledgedMsgCount: ${e.unacknowledgedMsgCount}, timeSinceOldestUnacknowledgedMsg: ${e.timeSinceOldestUnacknowledgedMsg}, timeSinceLastReceivedSomeData: ${e.timeSinceLastReceivedSomeData}).`);
+-			this._beginReconnecting();
+-		}));
++		// A local process can be busy without servicing IPC while its owned carrier is
++		// still alive. Replacing that socket loses useful progress and can strand its
++		// replay handshake. Actual socket closure above still reconnects immediately.
++		if (this._options.transportKind !== 'localProcess') {
++			this._register(protocol.onSocketTimeout((e) => {
++				const logPrefix = commonLogPrefix(this._connectionType, this.reconnectionToken, true);
++				this._options.logService.info(`${logPrefix} received socket timeout event (reason: ${e.reason}, unacknowledgedMsgCount: ${e.unacknowledgedMsgCount}, timeSinceOldestUnacknowledgedMsg: ${e.timeSinceOldestUnacknowledgedMsg}, timeSinceLastReceivedSomeData: ${e.timeSinceLastReceivedSomeData}).`);
++				this._beginReconnecting();
++			}));
++		}
+ 
+ 		PersistentConnection._instances.push(this);
+ 		this._register(toDisposable(() => {
+diff --git a/src/vs/platform/remote/test/common/remoteAgentConnection.test.ts b/src/vs/platform/remote/test/common/remoteAgentConnection.test.ts
+index a52ac84e..deac5bb7 100644
+--- a/src/vs/platform/remote/test/common/remoteAgentConnection.test.ts
++++ b/src/vs/platform/remote/test/common/remoteAgentConnection.test.ts
+@@ -22,13 +22,18 @@ class TestSocket implements ISocket {
+ 	public readonly onClose: Event<SocketCloseEvent> = this._onClose.event;
+ 	private readonly _onEnd = new Emitter<void>();
+ 	public readonly onEnd: Event<void> = this._onEnd.event;
++	public receive: ((buffer: VSBuffer) => void) | undefined;
+ 
+-	write(buffer: VSBuffer): void { }
++	write(buffer: VSBuffer): void { this.receive?.(buffer); }
+ 	end(): void { }
+ 	async drain(): Promise<void> { }
+ 	traceSocketEvent(type: SocketDiagnosticsEventType, data?: unknown): void { }
+ 	dispose(): void { }
+ 
++	public fireData(buffer: VSBuffer): void {
++		this._onData.fire(buffer);
++	}
++
+ 	public fireClose(): void {
+ 		this._onClose.fire(undefined);
+ 	}
+@@ -39,8 +44,8 @@ class TestPersistentConnection extends PersistentConnection {
+ 	public reconnectAttempts = 0;
+ 	public reconnectSucceeds = false;
+ 
+-	constructor(options: IConnectionOptions, protocol: PersistentProtocol) {
+-		super(ConnectionType.Management, options, 'test-reconnection-token', protocol, /* reconnectionFailureIsFatal */ false);
++	constructor(options: IConnectionOptions, protocol: PersistentProtocol, connectionType = ConnectionType.Management) {
++		super(connectionType, options, 'test-reconnection-token', protocol, /* reconnectionFailureIsFatal */ false);
+ 	}
+ 
+ 	protected async _reconnect(): Promise<void> {
+@@ -124,6 +129,83 @@ suite('RemoteAgentConnection', () => {
+ 		}
+ 	});
+ 
++	function connectionOptions(transportKind?: IConnectionOptions['transportKind']): IConnectionOptions {
++		return {
++			transportKind,
++			commit: undefined,
++			quality: undefined,
++			// A loopback address alone must never opt a remote connection into local IPC policy.
++			addressProvider: { getAddress: async () => ({ connectTo: new WebSocketRemoteConnection('localhost', 0), connectionToken: undefined }) },
++			remoteSocketFactoryService: new RemoteSocketFactoryService(),
++			signService: new TestSignService(),
++			logService: new NullLogService(),
++			ipcLogger: null,
++		};
++	}
++
++	for (const connectionType of [ConnectionType.Management, ConnectionType.ExtensionHost]) {
++		test(`owned local process ${connectionType} survives a busy peer, drains real protocol acknowledgements and reconnects on close`, async () => {
++			const clock = sinon.useFakeTimers();
++			const disposables = new DisposableStore();
++			try {
++				const socket = new TestSocket(), peer = new TestSocket();
++				const protocol = disposables.add(new PersistentProtocol({ socket, sendKeepAlive: false }));
++				const peerProtocol = disposables.add(new PersistentProtocol({ socket: peer, sendKeepAlive: false }));
++				const pending: VSBuffer[] = [], received: string[] = [];
++				socket.receive = buffer => pending.push(buffer);
++				peer.receive = buffer => socket.fireData(buffer);
++				disposables.add(peerProtocol.onMessage(buffer => received.push(buffer.toString())));
++				const connection = disposables.add(new TestPersistentConnection(connectionOptions('localProcess'), protocol, connectionType));
++				connection.reconnectSucceeds = true;
++				protocol.send(VSBuffer.fromString('extension request while peer performs bulk work'));
++				await clock.tickAsync(25000);
++				const busy = { connected: connection.isConnected, attempts: connection.reconnectAttempts, unacknowledged: protocol.unacknowledgedCount };
++				// The peer resumes and returns an ACK generated by the actual PersistentProtocol.
++				for (const buffer of pending) peer.fireData(buffer);
++				await clock.tickAsync(2500);
++				const resumed = { connected: connection.isConnected, attempts: connection.reconnectAttempts, unacknowledged: protocol.unacknowledgedCount, received };
++				socket.fireClose();
++				await clock.tickAsync(0);
++				assert.deepStrictEqual({ busy, resumed, afterClose: connection.reconnectAttempts }, {
++					busy: { connected: true, attempts: 0, unacknowledged: 1 },
++					resumed: { connected: true, attempts: 0, unacknowledged: 0, received: ['extension request while peer performs bulk work'] },
++					afterClose: 1,
++				});
++			} finally { disposables.dispose(); clock.restore(); }
++		});
++	}
++
++	for (const transportKind of [undefined, 'remote'] as const) {
++		test(`remote transport ${transportKind ?? 'default localhost'} retains the 20 second ACK timeout`, async () => {
++			const clock = sinon.useFakeTimers();
++			const disposables = new DisposableStore();
++			try {
++				const protocol = disposables.add(new PersistentProtocol({ socket: new TestSocket(), sendKeepAlive: false }));
++				const connection = disposables.add(new TestPersistentConnection(connectionOptions(transportKind), protocol));
++				connection.reconnectSucceeds = true;
++				protocol.send(VSBuffer.fromString('unacknowledged remote request'));
++				await clock.tickAsync(19999);
++				const beforeDeadline = connection.reconnectAttempts;
++				await clock.tickAsync(2);
++				assert.deepStrictEqual({ beforeDeadline, afterDeadline: connection.reconnectAttempts }, { beforeDeadline: 0, afterDeadline: 1 });
++			} finally { disposables.dispose(); clock.restore(); }
++		});
++	}
++
++	for (const transportKind of ['localProcess', 'remote'] as const) {
++		test(`${transportKind} idle carrier uses its own liveness policy`, async () => {
++			const clock = sinon.useFakeTimers();
++			const disposables = new DisposableStore();
++			try {
++				const protocol = disposables.add(new PersistentProtocol({ socket: new TestSocket() }));
++				const connection = disposables.add(new TestPersistentConnection(connectionOptions(transportKind), protocol));
++				connection.reconnectSucceeds = true;
++				await clock.tickAsync(20001);
++				assert.strictEqual(connection.reconnectAttempts, transportKind === 'localProcess' ? 0 : 1);
++			} finally { disposables.dispose(); clock.restore(); }
++		});
++	}
++
+ 	test('reconnection grace period is immune to wall-clock jumps', async () => {
+ 		const clock = sinon.useFakeTimers();
+ 		const disposables = new DisposableStore();
 diff --git a/src/vs/platform/request/node/proxy.ts b/src/vs/platform/request/node/proxy.ts
 index a87fb31a..68a220f5 100644
 --- a/src/vs/platform/request/node/proxy.ts
@@ -3328,7 +3682,7 @@ index 085d6edd..f38bd7d5 100644
 +	}
  });
 diff --git a/src/vs/workbench/contrib/webview/browser/pre/index.html b/src/vs/workbench/contrib/webview/browser/pre/index.html
-index 0b840cb7..d411c13c 100644
+index 0b840cb7..92144efb 100644
 --- a/src/vs/workbench/contrib/webview/browser/pre/index.html
 +++ b/src/vs/workbench/contrib/webview/browser/pre/index.html
 @@ -5,7 +5,7 @@
@@ -3336,95 +3690,158 @@ index 0b840cb7..d411c13c 100644
  
  	<meta http-equiv="Content-Security-Policy"
 -		content="default-src 'none'; script-src 'sha256-29YeDbmHnhN2BgMJKVq7vDCMiuya6rpEctI6SkJFfJc=' 'self'; frame-src 'self'; style-src 'unsafe-inline';">
-+		content="default-src 'none'; script-src 'sha256-PrK0S1PGjGJseEIewxhvBTIw2x6Ci21IJIkOZ3gFWMg=' 'self'; frame-src 'self'; style-src 'unsafe-inline';">
++		content="default-src 'none'; script-src 'sha256-UVrrKG0271pIkk1pC6r2VYW0+n579gzG4Xj2ju8ijxY=' 'self'; frame-src 'self'; style-src 'unsafe-inline';">
  
  	<!-- Disable pinch zooming -->
  	<meta name="viewport"
-@@ -272,7 +272,7 @@
+@@ -271,7 +271,7 @@
+ 				return reject(new Error('Service Workers are not enabled. Webviews will not work. Try disabling private/incognito mode.'));
  			}
  
- 			const swPath = encodeURI(`service-worker.js?v=${expectedWorkerVersion}&vscode-resource-base-authority=${searchParams.get('vscode-resource-base-authority')}&remoteAuthority=${searchParams.get('remoteAuthority') ?? ''}&platform=${searchParams.get('platform')}`);
--			navigator.serviceWorker.register(swPath, { type: 'module', updateViaCache: 'none' })
-+			navigator.serviceWorker.register(swPath)
+-			const swPath = encodeURI(`service-worker.js?v=${expectedWorkerVersion}&vscode-resource-base-authority=${searchParams.get('vscode-resource-base-authority')}&remoteAuthority=${searchParams.get('remoteAuthority') ?? ''}&platform=${searchParams.get('platform')}`);
++			const swPath = encodeURI(`service-worker.js?v=${expectedWorkerVersion}&vscode-resource-base-authority=${searchParams.get('vscode-resource-base-authority')}&remoteAuthority=${searchParams.get('remoteAuthority') ?? ''}&platform=${searchParams.get('platform')}${searchParams.get('localProcessHost') === 'true' ? '&localProcessHost=true' : ''}`);
+ 			navigator.serviceWorker.register(swPath, { type: 'module', updateViaCache: 'none' })
  				.then(async registration => {
  					if (navigator.serviceWorker.controller) {
- 						// A previous SW is already controlling. Force an update
-@@ -351,6 +351,12 @@
+@@ -349,6 +349,12 @@
  
- 				const hostname = location.hostname;
+ 				const parentOrigin = searchParams.get('parentOrigin');
  
-+				// It is safe to run if we are on the same host.
-+				const parent = new URL(parentOrigin)
-+				if (parent.hostname === hostname) {
-+					return start(parentOrigin)
++				// Pinned code-server self-hosted webviews share the editor origin.
++				// Match scheme, host and port; cross-origin hosts use the hash below.
++				if (parentOrigin === location.origin) {
++					return start(parentOrigin);
 +				}
 +
+ 				const hostname = location.hostname;
+ 
  				if (!crypto.subtle) {
- 					// cannot validate, not running in a secure context
- 					throw new Error(`'crypto.subtle' is not available so webviews will not work. This is likely because the editor is not running in a secure context (https://developer.mozilla.org/en-US/docs/Web/Security/Secure_Contexts).`);
-diff --git a/src/vs/workbench/contrib/webview/browser/webviewElement.ts b/src/vs/workbench/contrib/webview/browser/webviewElement.ts
-index 22f5f8c4..f54b94bb 100644
---- a/src/vs/workbench/contrib/webview/browser/webviewElement.ts
-+++ b/src/vs/workbench/contrib/webview/browser/webviewElement.ts
-@@ -15,7 +15,7 @@ import { Lazy } from '../../../../base/common/lazy.js';
- import { Disposable, DisposableStore, IDisposable, MutableDisposable, toDisposable } from '../../../../base/common/lifecycle.js';
- import { COI, Schemas } from '../../../../base/common/network.js';
- import { observableValue } from '../../../../base/common/observable.js';
--import { isEqualAuthority } from '../../../../base/common/resources.js';
-+import { isEqualAuthority, isEqualOrParent } from '../../../../base/common/resources.js';
- import { listenStream } from '../../../../base/common/stream.js';
- import { URI } from '../../../../base/common/uri.js';
- import { generateUuid } from '../../../../base/common/uuid.js';
-@@ -32,6 +32,7 @@ import { INotificationService } from '../../../../platform/notification/common/n
- import { IRemoteAuthorityResolverService } from '../../../../platform/remote/common/remoteAuthorityResolver.js';
- import { ITunnelService } from '../../../../platform/tunnel/common/tunnel.js';
- import { WebviewPortMappingManager } from '../../../../platform/webview/common/webviewPortMapping.js';
-+import { IBrowserWorkbenchEnvironmentService } from '../../../services/environment/browser/environmentService.js';
- import { IWorkbenchEnvironmentService } from '../../../services/environment/common/environmentService.js';
- import { IRemoteAgentService } from '../../../services/remote/common/remoteAgentService.js';
- import { decodeAuthority, webviewGenericCspSource, webviewMouseActivityEvent, webviewRootResourceAuthority } from '../common/webview.js';
-@@ -869,6 +870,8 @@ export class WebviewElement extends Disposable implements IWebviewElement, Webvi
- 					const rangeHeader = range
- 						? `bytes ${range.start}-${rangeEnd}/${result.size}`
- 						: undefined;
-+					// The service worker only stores responses that have an etag.
-+					const etag = this._isFileCacheAllowed(uri) ? result.etag : undefined;
- 					if (WebviewElement._supportsTransferableStreams.value) {
- 						let controller: ReadableStreamDefaultController<Uint8Array<ArrayBuffer>> | undefined;
- 						let closed = false;
-@@ -920,7 +923,7 @@ export class WebviewElement extends Disposable implements IWebviewElement, Webvi
- 							status: range ? 206 : 200,
- 							path: uri.path,
- 							mime: result.mimeType,
--							etag: result.etag,
-+							etag,
- 							mtime: result.mtime,
- 							range: rangeHeader,
- 							stream,
-@@ -932,7 +935,7 @@ export class WebviewElement extends Disposable implements IWebviewElement, Webvi
- 							status: range ? 206 : 200,
- 							path: uri.path,
- 							mime: result.mimeType,
--							etag: result.etag,
-+							etag,
- 							mtime: result.mtime,
- 							range: rangeHeader,
- 						});
-@@ -989,6 +992,14 @@ export class WebviewElement extends Disposable implements IWebviewElement, Webvi
- 		});
+diff --git a/src/vs/workbench/contrib/webview/browser/pre/service-worker.js b/src/vs/workbench/contrib/webview/browser/pre/service-worker.js
+index d602e909..87824bc1 100644
+--- a/src/vs/workbench/contrib/webview/browser/pre/service-worker.js
++++ b/src/vs/workbench/contrib/webview/browser/pre/service-worker.js
+@@ -8,7 +8,7 @@
+ /** @type {ServiceWorkerGlobalScope} */
+ const sw = /** @type {any} */ (self);
+ 
+-const VERSION = 6;
++const VERSION = 7;
+ 
+ const maxActiveHostResourceResponseBodies = 32;
+ 
+@@ -19,7 +19,8 @@ const rootPath = sw.location.pathname.replace(/\/service-worker.js$/, '');
+ const searchParams = new URL(location.toString()).searchParams;
+ 
+ const remoteAuthority = searchParams.get('remoteAuthority');
+-const shouldLimitHostResourceResponseBodies = searchParams.get('platform') === 'electron';
++const onElectron = searchParams.get('platform') === 'electron';
++const shouldLimitHostResourceResponseBodies = onElectron || searchParams.get('localProcessHost') === 'true';
+ 
+ /**
+  * Origin used for resources
+@@ -42,6 +43,8 @@ perfMark('scriptStart');
+ 
+ /** @type {number} */
+ const resolveTimeout = 30_000;
++// CacheStorage is optional; a stalled cache must not prevent an authorized host read.
++const cacheLookupTimeout = 1_000;
+ 
+ 
+ /**
+@@ -208,7 +211,7 @@ function trackReadableStreamLifetime(stream, onDidFinish) {
+ 		},
+ 		cancel(reason) {
+ 			const cancellation = reader.cancel(reason).catch(() => undefined);
+-			if (shouldLimitHostResourceResponseBodies) {
++			if (onElectron) {
+ 				return cancellation.finally(finish);
+ 			}
+ 			finish();
+@@ -412,6 +415,29 @@ sw.addEventListener('activate', (event) => {
+  * @property {string} query
+  */
+ 
++/**
++ * @param {Request} request
++ * @returns {Promise<Response | undefined>}
++ */
++async function getCachedResource(request) {
++	let timeout;
++	/** @type {Promise<undefined>} */
++	const budget = new Promise(resolve => { timeout = setTimeout(() => resolve(undefined), cacheLookupTimeout); });
++	try {
++		return await Promise.race([
++			(async () => {
++				const cache = await caches.open(resourceCacheName);
++				return cache.match(request);
++			})(),
++			budget,
++		]);
++	} catch {
++		return undefined;
++	} finally {
++		clearTimeout(timeout);
++	}
++}
++
+ /**
+  * @param {FetchEvent} event
+  * @param {ResourceRequestUrlComponents} requestUrlComponents
+@@ -519,13 +545,17 @@ async function processResourceRequest(
+ 
+ 			if (shouldTryCaching && entry.etag) {
+ 				const [responseStream, cacheStream] = entry.stream.tee();
+-				const releaseAfterResponseAndCache = createJoinedFinalizer(releaseHostResourceResponseBody, 2);
+-				const response = new Response(trackReadableStreamLifetime(responseStream, releaseAfterResponseAndCache), { status: 200, headers });
++				// Browser cancellation must release its host slot even if the optional
++				// cache write never finishes. Electron retains its joined lifetime.
++				const releaseAfterResponse = onElectron
++					? createJoinedFinalizer(releaseHostResourceResponseBody, 2)
++					: releaseHostResourceResponseBody;
++				const response = new Response(trackReadableStreamLifetime(responseStream, releaseAfterResponse), { status: 200, headers });
+ 				const responseForCache = new Response(cacheStream, { status: 200, headers });
+ 				void caches.open(resourceCacheName)
+ 					.then(cache => cache.put(event.request, responseForCache))
+ 					.then(undefined, () => undefined)
+-					.finally(releaseAfterResponseAndCache);
++					.finally(onElectron ? releaseAfterResponse : () => { });
+ 				return response;
+ 			}
+ 
+@@ -536,8 +566,7 @@ async function processResourceRequest(
+ 	/** @type {Response|undefined} */
+ 	let cached;
+ 	if (shouldTryCaching) {
+-		const cache = await caches.open(resourceCacheName);
+-		cached = await cache.match(event.request);
++		cached = await getCachedResource(event.request);
  	}
  
-+	private _isFileCacheAllowed(uri: URI): boolean {
-+		if ((this._environmentService as IBrowserWorkbenchEnvironmentService).isEnabledFileCache) {
-+			return true;
+ 	// Parse range header to forward to the host so it can read only the needed bytes
+diff --git a/src/vs/workbench/contrib/webview/browser/webviewElement.ts b/src/vs/workbench/contrib/webview/browser/webviewElement.ts
+index 22f5f8c4..1894656e 100644
+--- a/src/vs/workbench/contrib/webview/browser/webviewElement.ts
++++ b/src/vs/workbench/contrib/webview/browser/webviewElement.ts
+@@ -111,7 +111,7 @@ export class WebviewElement extends Disposable implements IWebviewElement, Webvi
+ 		}
+ 	});
+ 
+-	private readonly _expectedServiceWorkerVersion = 6; // Keep this in sync with the version in service-worker.js
++	private readonly _expectedServiceWorkerVersion = 7; // Keep this in sync with the version in service-worker.js
+ 
+ 	private _element: HTMLIFrameElement | undefined;
+ 	protected get element(): HTMLIFrameElement | undefined { return this._element; }
+@@ -461,6 +461,10 @@ export class WebviewElement extends Disposable implements IWebviewElement, Webvi
+ 			mountId: this._mountId ?? '',
+ 		};
+ 
++		if (this._environmentService.localProcessHost) {
++			params.localProcessHost = 'true';
 +		}
-+		const extensionLocation = this.extension?.location;
-+		return !!extensionLocation && isEqualOrParent(uri, extensionLocation);
-+	}
 +
- 	private async localLocalhost(id: string, origin: string) {
- 		const authority = this._environmentService.remoteAuthority;
- 		const resolveAuthority = authority ? await this._remoteAuthorityResolverService.resolveAuthority(authority) : undefined;
+ 		if (this._options.disableServiceWorker) {
+ 			params.disableServiceWorker = 'true';
+ 		}
 diff --git a/src/vs/workbench/contrib/welcomeGettingStarted/browser/gettingStarted.ts b/src/vs/workbench/contrib/welcomeGettingStarted/browser/gettingStarted.ts
 index db913f20..28c9b4e4 100644
 --- a/src/vs/workbench/contrib/welcomeGettingStarted/browser/gettingStarted.ts
@@ -4533,6 +4950,38 @@ index 3d0f306a..acdb44dd 100644
  	}
  }
  
+diff --git a/src/vs/workbench/services/extensions/common/abstractExtensionService.ts b/src/vs/workbench/services/extensions/common/abstractExtensionService.ts
+index 30f356d7..1ded0b0d 100644
+--- a/src/vs/workbench/services/extensions/common/abstractExtensionService.ts
++++ b/src/vs/workbench/services/extensions/common/abstractExtensionService.ts
+@@ -317,7 +317,7 @@ export abstract class AbstractExtensionService extends Disposable implements IEx
+ 
+ 		// Update the local registry
+ 		const result = this._registry.deltaExtensions(lock, toAdd, toRemove.map(e => e.identifier));
+-		this._onDidChangeExtensions.fire({ added: toAdd, removed: toRemove });
++		const extensionChanges = { added: toAdd, removed: toRemove };
+ 
+ 		toRemove = toRemove.concat(result.removedDueToLooping);
+ 		if (result.removedDueToLooping.length > 0) {
+@@ -331,12 +331,15 @@ export abstract class AbstractExtensionService extends Disposable implements IEx
+ 		// enable or disable proposed API per extension
+ 		this._extensionsProposedApi.updateEnabledApiProposals(toAdd);
+ 
++		// Synchronize the host registries before publishing contributions. Otherwise a
++		// newly visible command can activate against a host that still has the old registry.
++		await this._updateExtensionsOnExtHosts(result.versionId, toAdd, toRemove.map(e => e.identifier));
++
++		this._onDidChangeExtensions.fire(extensionChanges);
++
+ 		// Update extension points
+ 		this._doHandleExtensionPoints((<IExtensionDescription[]>[]).concat(toAdd).concat(toRemove), false);
+ 
+-		// Update the extension host
+-		await this._updateExtensionsOnExtHosts(result.versionId, toAdd, toRemove.map(e => e.identifier));
+-
+ 		for (let i = 0; i < toAdd.length; i++) {
+ 			this._activateAddedExtensionIfNeeded(toAdd[i]);
+ 		}
 diff --git a/src/vs/workbench/services/extensions/common/extensionHostKind.ts b/src/vs/workbench/services/extensions/common/extensionHostKind.ts
 index 9557a9d8..18a72fcb 100644
 --- a/src/vs/workbench/services/extensions/common/extensionHostKind.ts
@@ -4718,7 +5167,7 @@ index 00000000..fe6c990a
 +	};
 +}
 diff --git a/src/vs/workbench/services/extensions/common/remoteExtensionHost.ts b/src/vs/workbench/services/extensions/common/remoteExtensionHost.ts
-index 2749e1f3..68cf2abf 100644
+index 2749e1f3..8c10aff2 100644
 --- a/src/vs/workbench/services/extensions/common/remoteExtensionHost.ts
 +++ b/src/vs/workbench/services/extensions/common/remoteExtensionHost.ts
 @@ -5,7 +5,8 @@
@@ -4774,7 +5223,15 @@ index 2749e1f3..68cf2abf 100644
  		this._protocol = null;
  		this._hasLostConnection = false;
  		this._terminating = false;
-@@ -145,44 +149,60 @@ export class RemoteExtensionHost extends Disposable implements IExtensionHost {
+@@ -90,6 +94,7 @@ export class RemoteExtensionHost extends Disposable implements IExtensionHost {
+ 
+ 	public start(): Promise<IMessagePassingProtocol> {
+ 		const options: IConnectionOptions = {
++			transportKind: this.runningLocation.kind === ExtensionHostKind.LocalProcess ? 'localProcess' : 'remote',
+ 			commit: this._productService.commit,
+ 			quality: this._productService.quality,
+ 			addressProvider: {
+@@ -145,44 +150,60 @@ export class RemoteExtensionHost extends Disposable implements IExtensionHost {
  					}
  				});
  
@@ -4871,7 +5328,7 @@ index 2749e1f3..68cf2abf 100644
  		});
  	}
  
-@@ -210,7 +230,7 @@ export class RemoteExtensionHost extends Disposable implements IExtensionHost {
+@@ -210,7 +231,7 @@ export class RemoteExtensionHost extends Disposable implements IExtensionHost {
  		this.remoteOS = remoteInitData.os;
  		this.extensions = remoteInitData.extensions;
  		const workspace = this._contextService.getWorkspace();
@@ -4880,7 +5337,7 @@ index 2749e1f3..68cf2abf 100644
  			commit: this._productService.commit,
  			version: this._productService.version,
  			quality: this._productService.quality,
-@@ -263,6 +283,8 @@ export class RemoteExtensionHost extends Disposable implements IExtensionHost {
+@@ -263,6 +284,8 @@ export class RemoteExtensionHost extends Disposable implements IExtensionHost {
  			autoStart: (this.startup === ExtensionHostStartup.EagerAutoStart),
  			uiKind: platform.isWeb ? UIKind.Web : UIKind.Desktop
  		};
@@ -4889,7 +5346,7 @@ index 2749e1f3..68cf2abf 100644
  	}
  
  	getInspectPort(): undefined {
-@@ -300,3 +322,6 @@ export class RemoteExtensionHost extends Disposable implements IExtensionHost {
+@@ -300,3 +323,6 @@ export class RemoteExtensionHost extends Disposable implements IExtensionHost {
  		}
  	}
  }
@@ -5219,6 +5676,37 @@ index 1e87f363..746128db 100644
  	test('resolves ambient vscode-remote semantics from the remote environment', async () => {
  		const pathService = createPathService(OperatingSystem.Windows);
  		const resource = URI.from({ scheme: Schemas.vscodeRemote, authority: 'ssh-remote+host', path: '/workspace' });
+diff --git a/src/vs/workbench/services/remote/common/abstractRemoteAgentService.ts b/src/vs/workbench/services/remote/common/abstractRemoteAgentService.ts
+index 4644fc51..02b4f053 100644
+--- a/src/vs/workbench/services/remote/common/abstractRemoteAgentService.ts
++++ b/src/vs/workbench/services/remote/common/abstractRemoteAgentService.ts
+@@ -39,7 +39,7 @@ export abstract class AbstractRemoteAgentService extends Disposable implements I
+ 	) {
+ 		super();
+ 		if (this._environmentService.remoteAuthority) {
+-			this._connection = this._register(new RemoteAgentConnection(this._environmentService.remoteAuthority, productService.commit, productService.quality, this.remoteSocketFactoryService, this._remoteAuthorityResolverService, signService, this._logService));
++			this._connection = this._register(new RemoteAgentConnection(this._environmentService.remoteAuthority, productService.commit, productService.quality, this.remoteSocketFactoryService, this._remoteAuthorityResolverService, signService, this._logService, this._environmentService.localProcessHost?.transportAuthority === this._environmentService.remoteAuthority ? 'localProcess' : 'remote'));
+ 		} else {
+ 			this._connection = null;
+ 		}
+@@ -170,7 +170,8 @@ class RemoteAgentConnection extends Disposable implements IRemoteAgentConnection
+ 		private readonly _remoteSocketFactoryService: IRemoteSocketFactoryService,
+ 		private readonly _remoteAuthorityResolverService: IRemoteAuthorityResolverService,
+ 		private readonly _signService: ISignService,
+-		private readonly _logService: ILogService
++		private readonly _logService: ILogService,
++		private readonly _transportKind: IConnectionOptions['transportKind']
+ 	) {
+ 		super();
+ 		this.remoteAuthority = remoteAuthority;
+@@ -223,6 +224,7 @@ class RemoteAgentConnection extends Disposable implements IRemoteAgentConnection
+ 	private async _createConnection(): Promise<Client<RemoteAgentConnectionContext>> {
+ 		let firstCall = true;
+ 		const options: IConnectionOptions = {
++			transportKind: this._transportKind,
+ 			commit: this._commit,
+ 			quality: this._quality,
+ 			addressProvider: {
 diff --git a/src/vs/workbench/services/remote/common/localProcessHostChannel.ts b/src/vs/workbench/services/remote/common/localProcessHostChannel.ts
 new file mode 100644
 index 00000000..2707c2f9
@@ -5861,6 +6349,106 @@ index ae70f342..d94be1f7 100644
  import './services/path/browser/pathService.js';
  import './services/themes/browser/browserHostColorSchemeService.js';
  import './services/encryption/browser/encryptionService.js';
+diff --git a/src/vs/base/test/node/zip/nativeZip.test.ts b/src/vs/base/test/node/zip/nativeZip.test.ts
+new file mode 100644
+index 00000000..35290ce8
+--- /dev/null
++++ b/src/vs/base/test/node/zip/nativeZip.test.ts
+@@ -0,0 +1,94 @@
++/*---------------------------------------------------------------------------------------------
++ *  Copyright (c) Microsoft Corporation. All rights reserved.
++ *  Licensed under the MIT License. See License.txt in the project root for license information.
++ *--------------------------------------------------------------------------------------------*/
++
++import assert from 'assert';
++import * as fs from 'fs';
++import { tmpdir } from 'os';
++import * as path from 'path';
++import { ZipFile } from 'yazl';
++import { CancellationToken, CancellationTokenSource } from '../../../common/cancellation.js';
++import { isCancellationError } from '../../../common/errors.js';
++import { extract } from '../../../node/zip.js';
++
++suite('Native Linux VSIX extraction', () => {
++	let directory: string;
++	let quarantineSeen: string[];
++	let watcher: fs.FSWatcher;
++	setup(async function () {
++		if (process.platform !== 'linux' || !fs.existsSync('/usr/bin/unzip')) { this.skip(); }
++		directory = await fs.promises.mkdtemp(path.join(tmpdir(), 'vscode-native-zip-test-'));
++		quarantineSeen = [];
++		watcher = fs.watch(directory, (_event, name) => { if (name?.toString().startsWith('.vscode-unzip-')) { quarantineSeen.push(name.toString()); } });
++	});
++	teardown(async () => { watcher?.close(); if (directory) { await fs.promises.rm(directory, { recursive: true, force: true }); } });
++	async function archive(entries: { name: string; contents?: string; mode?: number }[]) {
++		const filename = path.join(directory, 'fixture.vsix');
++		const zip = new ZipFile();
++		for (const entry of entries) { zip.addBuffer(Buffer.from(entry.contents ?? entry.name), entry.name, { mode: entry.mode ?? 0o100644, compress: false }); }
++		const output = fs.createWriteStream(filename);
++		const done = new Promise<void>((resolve, reject) => { output.once('close', resolve); output.once('error', reject); zip.outputStream.once('error', reject); });
++		zip.outputStream.pipe(output); zip.end(); await done;
++		return filename;
++	}
++	async function assertClean() { assert.deepStrictEqual((await fs.promises.readdir(directory)).filter(name => name.startsWith('.vscode-unzip-')), []); }
++
++	test('native extraction preserves bytes, executable mode and bare-prefix VSIX metadata', async () => {
++		const source = await archive([{ name: 'extension/package.json', contents: '{"name":"fixture"}' }, { name: 'extension/bin/tool', contents: 'native executable fixture', mode: 0o100755 }, { name: 'extension.vsixmanifest', contents: 'manifest' }, { name: '[Content_Types].xml', contents: 'outside selected subtree' }]);
++		const target = path.join(directory, 'output');
++		const previous = process.env.UNZIPOPT; process.env.UNZIPOPT = '-j';
++		try { await extract(source, target, { sourcePath: 'extension', overwrite: true }, CancellationToken.None); }
++		finally { if (previous === undefined) { delete process.env.UNZIPOPT; } else { process.env.UNZIPOPT = previous; } }
++		assert.ok(quarantineSeen.length > 0, 'The real native path must have run');
++		assert.strictEqual(await fs.promises.readFile(path.join(target, 'bin/tool'), 'utf8'), 'native executable fixture');
++		assert.strictEqual((await fs.promises.stat(path.join(target, 'bin/tool'))).mode & 0o777, 0o755 & ~process.umask());
++		assert.strictEqual(await fs.promises.readFile(path.join(target, '.vsixmanifest'), 'utf8'), 'manifest');
++		assert.ok(!fs.existsSync(path.join(target, '[Content_Types].xml'))); await assertClean();
++	});
++
++	test('trailing-slash source preserves subtree selection and replaces only an empty private target', async () => {
++		const source = await archive([{ name: 'extension/file', contents: 'contents' }, { name: 'extension.vsixmanifest', contents: 'outside' }]);
++		const target = path.join(directory, 'output'); await fs.promises.mkdir(target, { mode: 0o700 });
++		await extract(source, target, { sourcePath: 'extension/', overwrite: true }, CancellationToken.None);
++		assert.ok(quarantineSeen.length > 0); assert.strictEqual(await fs.promises.readFile(path.join(target, 'file'), 'utf8'), 'contents'); assert.ok(!fs.existsSync(path.join(target, '.vsixmanifest'))); await assertClean();
++	});
++
++	test('symlinks and non-ASCII paths retain the stock regular-file extraction semantics', async () => {
++		const source = await archive([{ name: 'extension/link', contents: 'relative-target', mode: 0o120777 }, { name: 'extension/é.txt', contents: 'unicode bytes' }]);
++		const target = path.join(directory, 'output'); await extract(source, target, { sourcePath: 'extension/' }, CancellationToken.None);
++		assert.strictEqual(quarantineSeen.length, 0); assert.ok((await fs.promises.lstat(path.join(target, 'link'))).isFile()); assert.strictEqual(await fs.promises.readFile(path.join(target, 'link'), 'utf8'), 'relative-target'); assert.strictEqual(await fs.promises.readFile(path.join(target, 'é.txt'), 'utf8'), 'unicode bytes'); await assertClean();
++	});
++
++	test('unsupported prefix outliers preserve the original source-prefix mapping', async () => {
++		const source = await archive([{ name: 'extension/file' }, { name: 'extension-extra/notes', contents: 'stock mapping' }]);
++		const target = path.join(directory, 'output'); await extract(source, target, { sourcePath: 'extension' }, CancellationToken.None);
++		assert.strictEqual(quarantineSeen.length, 0); assert.strictEqual(await fs.promises.readFile(path.join(target, '-extra/notes'), 'utf8'), 'stock mapping'); await assertClean();
++	});
++
++	test('path traversal is rejected without entering native extraction or writing outside target', async () => {
++		const source = await archive([{ name: 'extension/xx/escape', contents: 'forbidden' }]);
++		const bytes = await fs.promises.readFile(source); const before = Buffer.from('extension/xx/escape'), after = Buffer.from('extension/../escape');
++		for (let at = bytes.indexOf(before); at !== -1; at = bytes.indexOf(before, at + before.length)) { after.copy(bytes, at); }
++		await fs.promises.writeFile(source, bytes); await assert.rejects(extract(source, path.join(directory, 'output'), { sourcePath: 'extension/' }, CancellationToken.None));
++		assert.strictEqual(quarantineSeen.length, 0); assert.ok(!fs.existsSync(path.join(directory, 'escape'))); await assertClean();
++	});
++
++	test('native CRC failure removes quarantine without promoting partial files', async () => {
++		const source = await archive([{ name: 'extension/file', contents: 'CRC_FIXTURE_PAYLOAD' }]);
++		const bytes = await fs.promises.readFile(source), at = bytes.indexOf(Buffer.from('CRC_FIXTURE_PAYLOAD')); assert.ok(at > 0); bytes[at] ^= 1; await fs.promises.writeFile(source, bytes);
++		const target = path.join(directory, 'output'); await assert.rejects(extract(source, target, { sourcePath: 'extension/' }, CancellationToken.None), /Native ZIP extraction failed/);
++		assert.ok(quarantineSeen.length > 0); assert.ok(!fs.existsSync(target)); await assertClean();
++	});
++
++	test('cancellation after native output begins kills extraction and removes only quarantine', async function () {
++		this.timeout(15000);
++		const source = await archive(Array.from({ length: 4000 }, (_, index) => ({ name: `extension/files/${index}.txt`, contents: 'bytes'.repeat(200) })));
++		const target = path.join(directory, 'output'), sibling = path.join(directory, 'keep'); await fs.promises.writeFile(sibling, 'untouched');
++		const cancellation = new CancellationTokenSource(); let partialOutputObserved = false;
++		const interval = setInterval(() => { for (const name of quarantineSeen) { const dir = path.join(directory, name, 'extension/files'); if (fs.existsSync(dir) && fs.readdirSync(dir).length > 0) { partialOutputObserved = true; cancellation.cancel(); break; } } }, 1);
++		try { await assert.rejects(extract(source, target, { sourcePath: 'extension/' }, cancellation.token), isCancellationError); }
++		finally { clearInterval(interval); cancellation.dispose(); }
++		assert.ok(partialOutputObserved, 'Cancellation must occur after the real native process writes output'); assert.ok(!fs.existsSync(target)); assert.strictEqual(await fs.promises.readFile(sibling, 'utf8'), 'untouched'); await assertClean();
++	});
++});
 diff --git a/src/vs/workbench/api/test/node/localProcessTunnelService.test.ts b/src/vs/workbench/api/test/node/localProcessTunnelService.test.ts
 new file mode 100644
 index 00000000..0276972a

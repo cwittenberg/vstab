@@ -7,6 +7,7 @@ import { mkdir, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises'
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { createRequire } from 'node:module';
+import { validateWebviewCsp } from './validate-webview-csp.mjs';
 
 const repository = resolve(import.meta.dirname, '..');
 const options = {};
@@ -17,6 +18,8 @@ for (let i = 2; i < process.argv.length; i += 2) {
   options[name.slice(2)] = process.argv[i + 1];
 }
 const source = resolve(options.source || join(repository, '.local/upstream-vscode-local-build'));
+const webviewBootstrap = 'vs/workbench/contrib/webview/browser/pre/index.html';
+validateWebviewCsp(await readFile(join(source, 'src', webviewBootstrap), 'utf8'), 'source webview bootstrap');
 const downstream = resolve(options.downstream || join(dirname(source), 'code-server-local-host-source'));
 const archive = resolve(options.archive || join(dirname(source), 'linux-runtime/guest/x86_64/inputs/code-server.tar.gz'));
 const platformPatch = resolve(options['platform-patch'] || join(dirname(source), 'local-process-host/platform.patch'));
@@ -99,6 +102,7 @@ const required = [
   'nls.messages.js', 'nls.messages.json', 'nls.keys.json', 'nls.metadata.json',
 ];
 for (const name of required) if (!(await stat(join(output, name))).isFile()) throw new Error('The core bundle is incomplete: ' + name);
+validateWebviewCsp(await readFile(join(output, webviewBootstrap), 'utf8'), 'emitted webview bootstrap');
 if (!(await readFile(join(output, 'vs/code/browser/workbench/workbench.js'), 'utf8')).includes('localProcessHost') ||
     !(await readFile(join(output, 'vs/workbench/api/node/extensionHostProcess.js'), 'utf8')).includes('transportAuthority'))
   throw new Error('The emitted core does not contain the complete first-party local host integration.');
@@ -147,9 +151,10 @@ const provenance = {
   publishedBuiltinsRebuilt: false, builtinMetadataFiles: metadata.length,
   platformPatchSha256: await fileHash(platformPatch), sourceOverlaySha256: hash(sourceOverlay),
   nodeVersion: process.version, tools, lockHashes, generatedInputs,
-  builder: { script: 'scripts/build-linux-workbench.mjs', sha256: await fileHash(import.meta.filename) },
+  builder: { script: 'scripts/build-linux-workbench.mjs', sha256: await fileHash(import.meta.filename),
+    inputs: { 'scripts/validate-webview-csp.mjs': await fileHash(join(repository, 'scripts/validate-webview-csp.mjs')) } },
   steps: ['checkApiProposalNamesTask()', 'copyCodiconsTask()', 'runEsbuildTranspile(out-build,true)', `runEsbuildBundle(${outputName},true,true,server-web)`],
-  validation: { requiredRuntimeFilesPresent: true, upstreamPostprocessedJavaScriptSyntaxCheck: true, fullTypeCheckClaimed: false },
+  validation: { requiredRuntimeFilesPresent: true, inlineWebviewCspHashesMatch: true, upstreamPostprocessedJavaScriptSyntaxCheck: true, fullTypeCheckClaimed: false },
   files,
 };
 await writeFile(output + '-provenance.json', JSON.stringify(provenance, null, 2) + '\n');

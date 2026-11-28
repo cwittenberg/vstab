@@ -130,7 +130,7 @@ def build(require_native_symbols=False):
             'ANDROID_KEY_ALIAS': config['alias'],
             'ANDROID_KEY_PASSWORD': password,
         })
-    version_code = environment.get('VSTAB_VERSION_CODE', '9')
+    version_code = environment.get('VSTAB_VERSION_CODE', '14')
     version_name = environment.get('VSTAB_VERSION_NAME', '0.2.1')
     runtime_abi = environment.get('VSTAB_RUNTIME_ABI', 'arm64-v8a')
     if runtime_abi not in ('arm64-v8a', 'x86_64'):

@@ -420,9 +420,7 @@ public class MainActivity extends Activity implements ConnectionController.Obser
             callbackView.evaluateJavascript("globalThis.dispatchEvent(new CustomEvent('vstab-auth-callback',{detail:"
                     + JSONObject.quote(address) + "}));", null);
         }));
-        // Also removes cache entries written by the first alpha before the
-        // bundled client adopted no-store. IndexedDB and workspace files stay.
-        web.clearCache(true);
+        clearLegacyWorkbenchCache(web);
         web.addOnLayoutChangeListener((view, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom) -> {
             if (right - left != oldRight - oldLeft || bottom - top != oldBottom - oldTop) {
                 notifyWorkbenchViewport((WebView) view);
@@ -544,6 +542,20 @@ public class MainActivity extends Activity implements ConnectionController.Obser
     private boolean sameWorkbench(Uri uri, String origin) {
         Uri base = Uri.parse(origin);
         return base.getScheme().equals(uri.getScheme()) && base.getHost().equals(uri.getHost()) && base.getPort() == uri.getPort();
+    }
+
+    private void clearLegacyWorkbenchCache(WebView target) {
+        String revision = Integer.toString(BuildConfig.VERSION_CODE);
+        try {
+            android.content.pm.PackageInfo installed = getPackageManager().getPackageInfo(getPackageName(), 0);
+            revision += ":" + installed.lastUpdateTime;
+        } catch (android.content.pm.PackageManager.NameNotFoundException ignored) { }
+        SharedPreferences cacheState = getSharedPreferences("workbench-cache", MODE_PRIVATE);
+        if (revision.equals(cacheState.getString("installed-revision", ""))) return;
+        // Purge legacy HTTP entries once per installed APK. Clearing the global
+        // WebView cache on every folder/window open disrupts other live views.
+        target.clearCache(true);
+        cacheState.edit().putString("installed-revision", revision).apply();
     }
 
     private void openExternal(Uri target) {

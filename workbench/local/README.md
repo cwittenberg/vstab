@@ -37,7 +37,7 @@ The builder checks source and archive pins, records the resolved build tools and
 
 Guest packaging consumes every `runtime: true` entry in the provenance inventory, including all NLS companions; `.map` files are diagnostic outputs. Do not mix a new browser bundle with old server, worker or NLS files. `scripts/update-linux-guest-core.py` validates this inventory before overlaying the paired core into an existing pinned guest.
 
-`editorCoreSha256` hashes the concatenation of `relativePath<TAB>sha256<TAB>bytes<LF>` for runtime entries in lexical path order. The frozen source build has core hash `1267d2f743ec44fdc6d9c73e2d49b2d64f4d9f95e890bd983fd4ce801b810e44` and complete source-patch hash `217ce7b95217cd27efdabe6d577f0bd12a906c35afeca39b5db466b61ab668f0`. This records build provenance; Android product-flow evidence is captured separately against the actual APK.
+`editorCoreSha256` hashes the concatenation of `relativePath<TAB>sha256<TAB>bytes<LF>` for runtime entries in lexical path order. The frozen source build has core hash `a29c7d53962872bcaba589ba4d0bd2866f70bd679fc17bd7b049ee94a59f8f96` and complete source-patch hash `ece84670753c0d645f11b575f7146ead10b7473ccf3e84df4620b4b7bf8eb505`. This records build provenance; Android product-flow evidence is captured separately against the actual APK.
 
 ## Native workbench controls
 
