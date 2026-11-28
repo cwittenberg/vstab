@@ -153,12 +153,20 @@ final class TermuxRuntimeHost {
             intent.putExtra("com.termux.RUN_COMMAND_COMMAND_LABEL", "VStab Linux environment");
             intent.putExtra("com.termux.RUN_COMMAND_PENDING_INTENT", pending);
             PENDING.put(request, completion);
-            context.startService(intent);
+            // RUN_COMMAND is itself a foreground service. Android can reject
+            // startService while Termux has no foreground process after reboot.
+            // Its onCreate immediately calls startForeground, so use the
+            // supported foreground-service entry point on modern Android.
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) context.startForegroundService(intent);
+            else context.startService(intent);
         } catch (Exception failure) {
             PENDING.remove(request);
             if (pending != null) pending.cancel();
             // Do not log the intent, its stdin, or exceptions that may echo it.
-            completion.accept(error("Termux could not start the Linux setup command. Open Termux, check its command permission and allow-external-apps setting, then retry."));
+            android.util.Log.w("VStabTermux", "Android rejected the command service: " + failure.getClass().getSimpleName());
+            completion.accept(error(failure instanceof SecurityException
+                    ? "Android denied permission to run commands in Termux. Allow the command permission, then retry."
+                    : "Android could not start Termux. Open Termux once, return to VStab and retry."));
         }
     }
 

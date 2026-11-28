@@ -72,6 +72,8 @@ final class ConnectionController {
         String environmentProvider = "ssh";
         String environmentId = "";
         boolean directLoopback;
+        boolean localProcessHost;
+        String editorCoreSha256 = "";
         final List<String> cookies;
         Ready(String origin, String url, Profile profile, String version, String serverVersion,
               String home, String folder, int remotePort, List<String> cookies) {

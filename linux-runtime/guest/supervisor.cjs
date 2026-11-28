@@ -40,35 +40,57 @@ function launch(command, args, options = {}) {
   child.on('exit', () => { children.delete(child); if (!stopping) fail('service_stopped:' + path.basename(command)); });
   return child;
 }
-function healthy(password) {
-  return new Promise(resolve => {
-    const body = 'password=' + encodeURIComponent(password);
-    const request = http.request({host: '127.0.0.1', port: 3000, path: '/login', method: 'POST',
-      headers: {'Content-Type': 'application/x-www-form-urlencoded', 'Content-Length': Buffer.byteLength(body)}}, response => {
-      response.resume(); response.on('end', () => {
-        if (response.statusCode !== 302 || !response.headers['set-cookie']?.length) return resolve(false);
-        const cookie = response.headers['set-cookie'].map(value => value.split(';', 1)[0]).join('; ');
-        resolve(workbenchHealthy(cookie));
+function createEditorHealthCheck(password, options = {}) {
+  const host = options.host || '127.0.0.1', port = options.port || 3000;
+  const origin = 'http://' + host + ':' + port;
+  const deadline = options.deadlineMs || Infinity;
+  let cookie, pending;
+  function request(target, body, timeoutMs) {
+    return new Promise(resolve => {
+      let done = false, timer;
+      const finish = value => { if (!done) { done = true; clearTimeout(timer); resolve(value); } };
+      const headers = cookie ? {Cookie: cookie} : {};
+      if (body !== undefined) Object.assign(headers, {'Content-Type': 'application/x-www-form-urlencoded', 'Content-Length': Buffer.byteLength(body)});
+      const call = http.request({host, port, path: target, method: body === undefined ? 'GET' : 'POST', headers}, response => {
+        let html = '';
+        response.on('data', chunk => {
+          html += chunk;
+          if (html.length > 2 * 1024 * 1024) { finish(null); call.destroy(); }
+        });
+        response.on('aborted', () => finish(null));
+        response.on('error', () => finish(null));
+        response.on('end', () => finish({status: response.statusCode, headers: response.headers, html}));
       });
+      // A wall-clock limit also bounds a peer that sends data continuously.
+      timer = setTimeout(() => { finish(null); call.destroy(); }, Math.max(1, Math.min(timeoutMs, deadline - Date.now())));
+      call.on('error', () => finish(null));
+      call.end(body);
     });
-    request.setTimeout(2000, () => request.destroy()); request.on('error', () => resolve(false)); request.end(body);
-  });
-}
-function workbenchHealthy(cookie, target = '/', redirects = 0) {
-  return new Promise(resolve => {
-    const workbench = http.get({host: '127.0.0.1', port: 3000, path: target, headers: {Cookie: cookie}}, page => {
-      if (page.statusCode === 302 && page.headers.location && redirects < 4) {
-        page.resume();
-        const next = new URL(page.headers.location, 'http://127.0.0.1:3000' + target);
-        if (next.origin !== 'http://127.0.0.1:3000') return resolve(false);
-        return resolve(workbenchHealthy(cookie, next.pathname + next.search, redirects + 1));
-      }
-      let html = '';
-      page.on('data', chunk => { html += chunk; if (html.length > 2 * 1024 * 1024) workbench.destroy(); });
-      page.on('end', () => resolve(page.statusCode === 200 && html.includes('vscode-workbench-web-configuration')));
-    });
-    workbench.setTimeout(10000, () => workbench.destroy()); workbench.on('error', () => resolve(false));
-  });
+  }
+  async function check() {
+    if (Date.now() >= deadline) return false;
+    if (!cookie) {
+      const login = await request('/login', 'password=' + encodeURIComponent(password), options.loginTimeoutMs || 60000);
+      if (login?.status !== 302 || !login.headers['set-cookie']?.length) return false;
+      cookie = login.headers['set-cookie'].map(value => value.split(';', 1)[0]).join('; ');
+    }
+    let target = '/';
+    for (let redirects = 0; redirects <= 4; redirects++) {
+      const page = await request(target, undefined, options.workbenchTimeoutMs || 120000);
+      if (!page) return false;
+      if (page.status === 401 || page.status === 403) { cookie = undefined; return false; }
+      if (page.status !== 302 || !page.headers.location) return page.status === 200 && page.html.includes('vscode-workbench-web-configuration');
+      let next;
+      try { next = new URL(page.headers.location, origin + target); } catch { return false; }
+      if (next.origin !== origin) return false;
+      if (next.pathname === '/login') { cookie = undefined; return false; }
+      target = next.pathname + next.search;
+    }
+    return false;
+  }
+  // Concurrent callers share one authentication/workbench probe. A delayed
+  // authenticated page keeps its session when retried, avoiding hash storms.
+  return () => pending || (pending = check().finally(() => { pending = undefined; }));
 }
 function sshHealthy() {
   return new Promise(resolve => {
@@ -100,6 +122,8 @@ function watchStopRequest(environmentId, stopGuest = stop, options = {}) {
   return timer;
 }
 async function main() {
+  // Recover a staged platform-only update before any editor process starts.
+  if (fs.existsSync('/usr/local/lib/vstab/platform-update.cjs')) require('./platform-update.cjs').recover();
   const source = fs.readFileSync('/run/vstab-bootstrap/bootstrap.env', 'utf8');
   if (Buffer.byteLength(source) > 2 * 1024 * 1024) throw Error('bootstrap_too_large');
   const config = Object.create(null);
@@ -171,17 +195,28 @@ async function main() {
     fs.mkdirSync(HOME + '/.ssh', {mode: 0o700}); fs.chownSync(HOME + '/.ssh', 1000, 1000);
   }
   const log = fs.openSync('/var/log/vstab-code-server.log', 'a', 0o600);
-  write('/run/vstab/code-server.yaml', 'bind-addr: 0.0.0.0:3000\nauth: password\npassword: ' + JSON.stringify(password) + '\ncert: false\ndisable-telemetry: true\ndisable-update-check: true\n', 0o600, true);
+  // Use code-server's supported pre-hashed credential mode. Plain-text mode
+  // performs Argon2 verification on every authenticated resource request.
+  // Hash once using the unchanged server dependency; login still verifies the
+  // original random machine secret and cookies use constant-time comparison.
+  const passwordHash = run(NODE, ['-e', "let input='';process.stdin.setEncoding('utf8');process.stdin.on('data',x=>input+=x);process.stdin.on('end',async()=>{try{process.stdout.write(await require('/opt/code-server/node_modules/argon2').hash(input));}catch{process.exitCode=1;}});"], password).trim();
+  if (!/^\$argon2(?:id|i|d)\$/.test(passwordHash)) throw Error('editor_credential_hash_failed');
+  write('/run/vstab/code-server.yaml', 'bind-addr: 0.0.0.0:3000\nauth: password\nhashed-password: ' + JSON.stringify(passwordHash) + '\ncert: false\ndisable-telemetry: true\ndisable-update-check: true\n', 0o600, true);
   fs.chmodSync('/run/vstab', 0o755);
   const server = launch('/opt/code-server/bin/code-server', ['--config', '/run/vstab/code-server.yaml',
+    // This backend is reached through the device's loopback gateway. Avoid
+    // spending emulated CPU compressing local filesystem and editor traffic.
+    '--vscode-option', 'disable-websocket-compression',
     '--user-data-dir', HOME + '/.local/share/vstab/user-data', '--extensions-dir', HOME + '/.local/share/vstab/extensions', HOME + '/workspaces/default'],
     {uid: 1000, gid: 1000, cwd: HOME, env: {HOME, USER: 'developer', LOGNAME: 'developer', SHELL: '/bin/bash',
       PATH: '/usr/local/bin:/usr/bin:/bin', LANG: 'C.UTF-8', TERM: 'xterm-256color', BROWSER: '/usr/local/bin/xdg-open'}, stdio: ['ignore', log, log]});
   const sshd = launch('/usr/sbin/sshd', ['-D', '-e'], {stdio: ['ignore', 'ignore', 'inherit']});
   let ready = false;
-  for (let attempt = 0; attempt < 120; attempt++) {
+  const deadlineMs = Date.now() + 240000;
+  const healthy = createEditorHealthCheck(password, {deadlineMs});
+  while (Date.now() < deadlineMs) {
     if (server.exitCode !== null || sshd.exitCode !== null) throw Error('service_start_failed');
-    if (await healthy(password) && await sshHealthy()) { ready = true; break; }
+    if (await healthy() && await sshHealthy()) { ready = true; break; }
     await new Promise(resolve => setTimeout(resolve, 500));
   }
   if (!ready) throw Error('editor_not_ready');
@@ -189,9 +224,10 @@ async function main() {
   const manifest = JSON.parse(fs.readFileSync('/usr/local/share/vstab/guest-build.json', 'utf8'));
   console.log('VSTAB_LINUX_READY ' + JSON.stringify({schema: 1, environmentId, sshPort: 22, editorPort: 3000,
     sshHostKey: {type, key}, backendPid: server.pid, codeVersion: manifest.codeVersion, serverVersion: manifest.serverVersion,
-    guestBuildId: manifest.guestBuildId, platformApiVersion: manifest.platformApiVersion, dataSchemaVersion: manifest.dataSchemaVersion,
+    guestBuildId: manifest.guestBuildId, editorCoreSha256: manifest.editorCoreSha256,
+    platformApiVersion: manifest.platformApiVersion, dataSchemaVersion: manifest.dataSchemaVersion,
     userDataMode: manifest.userDataMode || 'whole-root', disk: rootDisk,
-    capabilities: {gracefulStopRequest: true, separateHomeDisk: false, diskGrowth: true, dnsRelay: true}}));
+    capabilities: {...manifest.capabilities, gracefulStopRequest: true, separateHomeDisk: false, diskGrowth: true, dnsRelay: true}}));
 }
 async function stop() {
   if (stopping) return; stopping = true;
@@ -202,7 +238,7 @@ async function stop() {
   run('/bin/sync', []);
   spawnSync('/bin/busybox', ['poweroff', '-f']);
 }
-module.exports = {watchStopRequest};
+module.exports = {watchStopRequest, createEditorHealthCheck};
 if (require.main === module) {
   for (const signal of ['SIGTERM', 'SIGINT', 'SIGPWR']) process.on(signal, () => { void stop(); });
   main().catch(error => {

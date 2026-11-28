@@ -137,13 +137,15 @@ def main():
         'debianPackageInventorySha256': sha(assembled / 'packages.tsv'),
         'filesClientSourceSha256': (assembled / 'files-client-source.sha256').read_text().strip() if (assembled / 'files-client-source.sha256').exists() else None,
         'filesClientBinarySha256': sha(assembled / 'rootfs/usr/local/bin/vstab-android-files') if (assembled / 'rootfs/usr/local/bin/vstab-android-files').exists() else None,
-        **{name: build_metadata[name] for name in ['guestBuildId', 'platformApiVersion', 'dataSchemaVersion', 'userDataMode', 'upgradePolicy', 'logicalDiskBytes', 'capabilities'] if name in build_metadata},
+        **{name: build_metadata[name] for name in ['guestBuildId', 'editorCoreSha256', 'platformApiVersion', 'dataSchemaVersion', 'userDataMode', 'upgradePolicy', 'logicalDiskBytes', 'capabilities'] if name in build_metadata},
         'prototype': True,
     }
     if 'initrd' in boot_files:
         architecture.update({'initrdAsset': prefix + 'initrd', 'initrdSha256': sha(destination / 'initrd')})
     elif (destination / 'initrd').exists():
         (destination / 'initrd').unlink()
+    if build_metadata.get('components', {}).get('coreOverlaySha256'):
+        architecture['coreOverlaySha256'] = build_metadata['components']['coreOverlaySha256']
     with manifest_path.with_suffix('.lock').open('a') as publication_lock:
         fcntl.flock(publication_lock, fcntl.LOCK_EX)
         manifest = json.loads(manifest_path.read_text()) if manifest_path.exists() else {

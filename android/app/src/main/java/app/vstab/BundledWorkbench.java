@@ -23,6 +23,7 @@ final class BundledWorkbench {
     final AuthCallbackServer authCallbacks;
     private final Context context;
     private final AssetManager assets;
+    private final String assetRoot;
     private final ConnectionController.Ready session;
     private final String origin;
     private final JSONObject manifest;
@@ -35,7 +36,13 @@ final class BundledWorkbench {
         this.context = context.getApplicationContext();
         this.assets = context.getAssets();
         this.session = java.util.Objects.requireNonNull(session, "A native backend session is required.");
-        manifest = new JSONObject(readText("workbench/bundle.json"));
+        assetRoot = session.localRuntime && session.localProcessHost ? "workbench-linux" : "workbench";
+        manifest = new JSONObject(readText(assetRoot + "/bundle.json"));
+        if (session.localRuntime && session.localProcessHost
+                && (!manifest.optBoolean("localProcessHost") || session.editorCoreSha256.isEmpty()
+                || !session.editorCoreSha256.equals(manifest.optString("editorCoreSha256")))) {
+            throw new IllegalStateException("The local editor and Linux platform versions differ. Update the Linux environment before opening it.");
+        }
         origin = session.origin;
         String expectedServer = manifest.getString("codeServerVersion");
         String expectedCode = manifest.getString("codeVersion");
@@ -90,19 +97,19 @@ final class BundledWorkbench {
                 if (!safeAssetPath(relative)) return missing();
                 if (verifiedBackend != null && verifiedBackend.contains("static/" + relative))
                     return verifiedResponse("static/" + relative, mime(relative));
-                return response(mime(relative), assets.open("workbench/static/" + relative, AssetManager.ACCESS_STREAMING), true);
+                return response(mime(relative), assets.open(assetRoot + "/static/" + relative, AssetManager.ACCESS_STREAMING), true);
             }
             if (path.startsWith("/controls/")) {
                 String relative = path.substring("/controls/".length());
                 if (!safeAssetPath(relative)) return missing();
-                return response(mime(relative), assets.open("workbench/controls/" + relative, AssetManager.ACCESS_STREAMING), true);
+                return response(mime(relative), assets.open(assetRoot + "/controls/" + relative, AssetManager.ACCESS_STREAMING), true);
             }
             if (path.startsWith("/_static/")) {
                 String relative = path.substring("/_static/".length());
                 if (!safeAssetPath(relative)) return missing();
                 if (verifiedBackend != null && verifiedBackend.contains("code-server-static/" + relative))
                     return verifiedResponse("code-server-static/" + relative, mime(relative));
-                return response(mime(relative), assets.open("workbench/code-server-static/" + relative, AssetManager.ACCESS_STREAMING), true);
+                return response(mime(relative), assets.open(assetRoot + "/code-server-static/" + relative, AssetManager.ACCESS_STREAMING), true);
             }
             if (path.equals(vsBase + "/manifest.json")) {
                 JSONObject app = new JSONObject();
@@ -138,15 +145,21 @@ final class BundledWorkbench {
         // it to a newly opened document model. Use Monaco's supported textarea
         // input path so Android Open with receives ordinary edits reliably.
         defaults.put("editor.editContext", false);
+        applyLocalTerminalPrompt(defaults, session.localRuntime);
         configuration.put("configurationDefaults", defaults);
         configuration.put("vstabDirectLoopback", session.directLoopback);
         configuration.put("vstabEnvironmentProvider", session.environmentProvider);
         configuration.put("remoteAuthority", "remote");
+        if (session.localRuntime && session.localProcessHost) {
+            configuration.put("localProcessHost", new JSONObject().put("transportAuthority", Uri.parse(origin).getEncodedAuthority()));
+            configuration.put("remoteStorageEnabled", true);
+        }
         configuration.put("userDataPath", session.home + "/.local/share/vstab/user-data");
         configuration.put("callbackRoute", trimLeading(vsBase) + "/callback");
         configuration.put("vstabAuthCallbackUrl", authCallbacks.url());
         if (session.localRuntime) {
-            configuration.put("folderUri", new JSONObject().put("scheme", "vscode-remote").put("authority", "remote").put("path", session.folder));
+            configuration.put("folderUri", new JSONObject().put("scheme", session.localProcessHost ? "file" : "vscode-remote")
+                    .put("authority", session.localProcessHost ? "" : "remote").put("path", session.folder));
         } else configuration.remove("folderUri");
         Uri address = Uri.parse(origin);
         org.json.JSONArray extensions = configuration.optJSONArray("additionalBuiltinExtensions");
@@ -160,7 +173,7 @@ final class BundledWorkbench {
                 .put("command", "workbench.action.remote.showMenu"));
         byte[] random = new byte[24]; new SecureRandom().nextBytes(random);
         String nonce = android.util.Base64.encodeToString(random, android.util.Base64.NO_WRAP | android.util.Base64.URL_SAFE);
-        String template = readText(manifest.optString("template", "workbench/workbench.html"));
+        String template = readText(manifest.optString("template", assetRoot + "/workbench.html"));
         String base = trimSlash(staticPrefix);
         if (!template.contains("{{VSTAB_LOCAL_BOOTSTRAP}}")) throw new IllegalStateException("The bundled startup hook is missing.");
         String html = template
@@ -176,6 +189,15 @@ final class BundledWorkbench {
         String originalEntry = "<script type=\"module\" src=\"" + base + "/out/vs/code/browser/workbench/workbench.js\"></script>";
         if (!html.contains(originalEntry)) throw new IllegalStateException("The bundled workbench startup entry is unexpected.");
         return html.replace(originalEntry, "");
+    }
+
+    static void applyLocalTerminalPrompt(JSONObject defaults, boolean localRuntime) throws org.json.JSONException {
+        if (!localRuntime) return;
+        JSONObject environment = defaults.optJSONObject("terminal.integrated.env.linux");
+        if (environment == null) environment = new JSONObject();
+        // Display preference only: the shell keeps its ordinary Linux user.
+        environment.put("PROMPT_COMMAND", "PS1='root@vstab:\\w\\$ '");
+        defaults.put("terminal.integrated.env.linux", environment);
     }
 
     private WebResourceResponse response(String mime, InputStream stream, boolean immutable) {

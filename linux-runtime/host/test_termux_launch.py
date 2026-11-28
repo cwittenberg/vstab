@@ -221,7 +221,7 @@ class InstalledGuestPinning(unittest.TestCase):
         path.write_text(''.join(key + '=' + base64.b64encode(value.encode()).decode() + '\n'
                                 for key, value in values.items()))
 
-    def select(self, **changes):
+    def select(self, observe_platform=False, **changes):
         offered = dict(self.installed, KERNEL_SHA256=hashlib.sha256(b'new kernel').hexdigest(),
             DISK_UNPACKED_SHA256=hashlib.sha256(b'new base image').hexdigest(),
             KERNEL_ARGS_B64=base64.b64encode(b'new unpaired kernel args').decode(), **changes)
@@ -233,6 +233,8 @@ read_guest_spec "$vstab_root/offered" vstab_spec
 pin_installed_guest
 printf 'PINNED\\t%s\\t%s\\t%s\\t%s\\t%s\\n' "${vstab_spec[KERNEL_SHA256]}" "${vstab_spec[DISK_UNPACKED_SHA256]}" "${vstab_spec[KERNEL_ARGS_B64]}" "${vstab_spec[DISK_GROWTH]:-false}" "${vstab_spec[LOGICAL_DISK_BYTES]:-0}"
 '''
+        if observe_platform:
+            script += '\nfor key in PLATFORM_INIT_SHA256 PLATFORM_UPDATER_SHA256 PLATFORM_MANIFEST_SHA256 PLATFORM_ARCHIVE_SHA256; do printf "%s\\t%s\\n" "$key" "${vstab_spec[$key]:-}"; done\n'
         before = {name: (self.root / name).read_bytes() for name in ['kernel', 'initrd', 'data.ext4'] if (self.root / name).exists()}
         completed = subprocess.run(['bash', '-s'], input=script, text=True, capture_output=True, timeout=10)
         for name, data in before.items(): self.assertEqual((self.root / name).read_bytes(), data)
@@ -251,6 +253,17 @@ printf 'PINNED\\t%s\\t%s\\t%s\\t%s\\t%s\\n' "${vstab_spec[KERNEL_SHA256]}" "${vs
         completed = self.select(CODE_VERSION='1.147.0')
         self.assertEqual(completed.returncode, 1)
         self.assertIn('VSTAB_TERMUX_RESULT\terror\t', completed.stdout)
+
+    def test_platform_update_changes_independently_of_the_paired_os(self):
+        fields = ['PLATFORM_INIT_SHA256', 'PLATFORM_UPDATER_SHA256',
+                  'PLATFORM_MANIFEST_SHA256', 'PLATFORM_ARCHIVE_SHA256']
+        self.installed.update({name: 'a' * 64 for name in fields})
+        self.write_spec(self.root / 'installed-guest', self.installed)
+        completed = self.select(observe_platform=True, **{name: 'b' * 64 for name in fields})
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        lines = completed.stdout.strip().splitlines()
+        self.assertEqual(lines[0].split('\t')[1:4], [self.installed['KERNEL_SHA256'], self.base, self.installed['KERNEL_ARGS_B64']])
+        self.assertEqual(dict(line.split('\t') for line in lines[1:]), {name: 'b' * 64 for name in fields})
 
     def test_missing_pairing_record_is_preserved_without_guessing(self):
         (self.root / 'installed-guest').unlink()

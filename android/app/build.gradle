@@ -16,12 +16,12 @@ def signingReady = signingNames.every { System.getenv(it) }
 if (signingNames.any { System.getenv(it) } && !signingReady) {
     throw new GradleException('All four ANDROID signing variables must be provided together')
 }
-def releaseVersionCode = System.getenv('VSTAB_VERSION_CODE') ?: '5'
-def releaseVersionName = System.getenv('VSTAB_VERSION_NAME') ?: '0.2.0'
+def releaseVersionCode = System.getenv('VSTAB_VERSION_CODE') ?: '9'
+def releaseVersionName = System.getenv('VSTAB_VERSION_NAME') ?: '0.2.1'
 def runtimeAbi = System.getenv('VSTAB_RUNTIME_ABI') ?: 'arm64-v8a'
 def linuxHostAssets = file(System.getenv('VSTAB_LINUX_ASSETS') ?: '../../.local/linux-runtime/assets')
 def linuxGuestAssets = file(System.getenv('VSTAB_LINUX_ASSETS') ?: '../../.local/linux-runtime/guest/assets')
-def workbenchAssets = file(System.getenv('VSTAB_WORKBENCH_ASSETS') ?: '../../.local/workbench-linux-assets')
+def workbenchAssets = file(System.getenv('VSTAB_WORKBENCH_ASSETS') ?: '../../.local/workbench-local-process-assets')
 if (!(runtimeAbi in ['arm64-v8a', 'x86_64'])) {
     throw new GradleException('VSTAB_RUNTIME_ABI must be arm64-v8a or x86_64')
 }
@@ -114,7 +114,9 @@ def prepareLocalRuntimeAssets = tasks.register('prepareLocalRuntimeAssets', Sync
         if (!manifest.isFile()) throw new GradleException('Build the Linux guest first.')
         def guest = new groovy.json.JsonSlurper().parse(manifest).architectures[runtimeAbi]
         if (guest == null) throw new GradleException("Build the Linux guest for ${runtimeAbi} first.")
-        def required = ['linux-runtime/guest-manifest.json', guest.kernelAsset, guest.diskAsset]
+        def required = ['linux-runtime/guest-manifest.json', guest.kernelAsset, guest.diskAsset,
+                        'linux-runtime/platform-init', 'linux-runtime/platform-update.cjs',
+                        'linux-runtime/platform-update.json', 'linux-runtime/platform-update.bin']
         if (guest.initrdAsset) required.add(guest.initrdAsset)
         fileTree(linuxGuestAssets) { include required }
     })
@@ -123,6 +125,10 @@ def prepareLocalRuntimeAssets = tasks.register('prepareLocalRuntimeAssets', Sync
         if (!new File(linuxHostAssets, 'linux-runtime/host-manifest.json').isFile()
                 || !new File(linuxGuestAssets, 'linux-runtime/guest-manifest.json').isFile()) {
             throw new GradleException('Build the shared Linux host and guest before assembling the app.')
+        }
+        ['platform-init', 'platform-update.cjs', 'platform-update.json', 'platform-update.bin'].each { name ->
+            if (!new File(linuxGuestAssets, "linux-runtime/${name}").isFile())
+                throw new GradleException('Package the verified Linux platform update before assembling the app.')
         }
     }
 }

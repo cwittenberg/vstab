@@ -13,14 +13,28 @@ function metadata(root, output, archive) {
     const actual = path.join(root, filename);
     if (fs.existsSync(actual)) components.integrationFiles[filename] = sha(actual);
   }
+  const coreOverlay = path.join(root, '/usr/local/share/vstab/core-overlay.json');
+  let localProcessHost = false;
+  let editorCoreSha256;
+  if (fs.existsSync(coreOverlay)) {
+    components.coreOverlaySha256 = sha(coreOverlay);
+    const core = JSON.parse(fs.readFileSync(coreOverlay, 'utf8'));
+    localProcessHost = core.capabilities?.localProcessHost === true;
+    if (localProcessHost) {
+      if (!/^[a-f0-9]{64}$/.test(core.editorCoreSha256 || '')) throw Error('Invalid editor core identity');
+      editorCoreSha256 = core.editorCoreSha256;
+    }
+  }
   const identity = {metadataSchema: 1, platformApiVersion: 1, dataSchemaVersion: 1,
     userDataMode: 'whole-root', upgradePolicy: 'preserve-installed-system', logicalDiskBytes: 8 * 1024 ** 3,
     serverVersion: '4.146.0', codeVersion: '1.146.0', components};
   const guestBuildId = crypto.createHash('sha256').update(JSON.stringify(identity)).digest('hex');
   return {schema: 1, guestBuildId, ...identity,
+    ...(editorCoreSha256 ? {editorCoreSha256} : {}),
     kernelVersion: fs.readFileSync(path.join(output, 'kernel-version.txt'), 'utf8').trim(),
     nodeVersion: fs.readFileSync(path.join(output, 'node-version.txt'), 'utf8').trim(),
-    capabilities: {gracefulStopRequest: true, separateHomeDisk: false, diskGrowth: true, dnsRelay: true}};
+    capabilities: {gracefulStopRequest: true, separateHomeDisk: false, diskGrowth: true, dnsRelay: true,
+      ...(localProcessHost ? {localProcessHost: true} : {})}};
 }
 module.exports = {metadata};
 if (require.main === module) {

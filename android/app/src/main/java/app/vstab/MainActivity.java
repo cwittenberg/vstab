@@ -452,6 +452,20 @@ public class MainActivity extends Activity implements ConnectionController.Obser
                 Uri target = request.getUrl();
                 if (sameWorkbench(target, origin)) {
                     String requested = target.getQueryParameter("folder");
+                    if (isLocal && requested != null && requested.startsWith("file:")) {
+                        Uri folder = Uri.parse(requested);
+                        String authority = folder.getAuthority();
+                        if ((authority != null && !authority.isEmpty() && !"localhost".equals(authority))
+                                || folder.getQuery() != null || folder.getFragment() != null) {
+                            Toast.makeText(MainActivity.this, "Choose a folder in the local Linux environment.", Toast.LENGTH_LONG).show();
+                            return true;
+                        }
+                        requested = folder.getPath();
+                        if (requested == null || !requested.startsWith("/")) {
+                            Toast.makeText(MainActivity.this, "Choose an absolute folder in the local Linux environment.", Toast.LENGTH_LONG).show();
+                            return true;
+                        }
+                    }
                     if (isLocal && requested != null && !requested.equals(selectedReady.folder)) {
                         try {
                             java.io.File selected = checkedLocalFolder(requested);
@@ -728,6 +742,7 @@ public class MainActivity extends Activity implements ConnectionController.Obser
         ConnectionController.Ready selected = new ConnectionController.Ready(base.origin, base.origin + "/?folder=" + Uri.encode(guestFolder), profile,
                 base.version, base.serverVersion, base.home, guestFolder, base.remotePort, base.cookies, true);
         selected.environmentId = base.environmentId; selected.environmentProvider = base.environmentProvider; selected.directLoopback = base.directLoopback;
+        selected.localProcessHost = base.localProcessHost; selected.editorCoreSha256 = base.editorCoreSha256;
         return selected;
     }
 
@@ -1389,7 +1404,7 @@ public class MainActivity extends Activity implements ConnectionController.Obser
         if (formOpen) {
             if (connection.isBusy()) disconnectToLocal(); else openWorkbench(null);
         } else if (active != null && !active.localRuntime) confirmDisconnect();
-        else if (runtime.current() != null) {
+        else if (runtime.current() != null || runtime.isStarting()) {
             new AlertDialog.Builder(this).setTitle("Local workspace")
                     .setMessage("Keep Linux running in the background, or stop it and end its running commands. Save your files before stopping.")
                     .setNegativeButton("Cancel", null)

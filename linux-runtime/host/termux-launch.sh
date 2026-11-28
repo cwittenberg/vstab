@@ -94,7 +94,7 @@ read_guest_spec() {
         [[ "$line" == *=* ]] || fail 'The Linux setup manifest contains an invalid line.'
         key=${line%%=*}; value=${line#*=}
         case "$key" in
-            SCHEMA|CODE_VERSION|SERVER_VERSION|KERNEL_SHA256|INITRD_SHA256|DISK_SHA256|DISK_UNPACKED_SHA256|DISK_COMPRESSION|DISK_GROWTH|LOGICAL_DISK_BYTES|KERNEL_ARGS_B64|QEMU_MEMORY_MIB|QEMU_SMP) ;;
+            SCHEMA|CODE_VERSION|SERVER_VERSION|KERNEL_SHA256|INITRD_SHA256|DISK_SHA256|DISK_UNPACKED_SHA256|DISK_COMPRESSION|DISK_GROWTH|LOGICAL_DISK_BYTES|KERNEL_ARGS_B64|QEMU_MEMORY_MIB|QEMU_SMP|PLATFORM_INIT_SHA256|PLATFORM_UPDATER_SHA256|PLATFORM_MANIFEST_SHA256|PLATFORM_ARCHIVE_SHA256) ;;
             *) fail 'The Linux setup manifest contains an unsupported field.' ;;
         esac
         [[ -z "${target[$key]+present}" ]] || fail 'The Linux setup manifest repeats a field.'
@@ -409,6 +409,18 @@ grow_guest_disk
 get_asset bootstrap "$vstab_root/boot/bootstrap.env.part" || fail 'The Linux pairing configuration could not be loaded.'
 mv "$vstab_root/boot/bootstrap.env.part" "$vstab_root/boot/bootstrap.env"
 rm -f "$vstab_root/boot/stop-request"
+# Platform files are versioned separately from the installed OS/kernel. They
+# repair or update the editor before its old supervisor starts, preserving the
+# user's ext4 disk even when that supervisor cannot reach editor readiness.
+for vstab_key in PLATFORM_INIT_SHA256 PLATFORM_UPDATER_SHA256 PLATFORM_MANIFEST_SHA256 PLATFORM_ARCHIVE_SHA256; do
+    [[ "${vstab_spec[$vstab_key]:-}" =~ ^[a-f0-9]{64}$ ]] || fail 'The Linux platform boot manifest is incomplete.'
+done
+verified_asset platform-init "${vstab_spec[PLATFORM_INIT_SHA256]}" "$vstab_root/boot/platform-init"
+verified_asset platform-updater "${vstab_spec[PLATFORM_UPDATER_SHA256]}" "$vstab_root/boot/platform-update.cjs"
+verified_asset platform-manifest "${vstab_spec[PLATFORM_MANIFEST_SHA256]}" "$vstab_root/boot/platform-update.json"
+verified_asset platform-archive "${vstab_spec[PLATFORM_ARCHIVE_SHA256]}" "$vstab_root/boot/platform-update.tar.gz"
+[[ " $vstab_kernel_args " != *' -- '* && "$vstab_kernel_args" != *$'\r'* ]] || fail 'The Linux base kernel command line cannot accept a platform boot stage.'
+vstab_kernel_args+=' init=/bin/busybox -- sh -c "/bin/busybox mkdir -p /mnt/vstab-boot; /bin/busybox mount -t 9p -o trans=virtio,version=9p2000.L,ro vstab-bootstrap /mnt/vstab-boot || exit 1; exec /bin/busybox sh /mnt/vstab-boot/platform-init"'
 vstab_machine_arguments=()
 if [[ "$vstab_arch" == x86_64 ]]; then
     vstab_machine_arguments=(-machine q35 -cpu max)

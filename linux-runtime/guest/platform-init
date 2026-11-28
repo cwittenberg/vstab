@@ -1,0 +1,36 @@
+#!/bin/busybox sh
+# APK-owned platform stage, entered before the persistent guest's init process.
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+platform_fail() {
+    printf 'VSTAB_LINUX_ERROR {"schema":1,"code":"%s"}\n' "$1"
+    sync
+    /bin/busybox poweroff -f
+    exit 1
+}
+mountpoint -q /proc || mount -t proc proc /proc || platform_fail platform_mount_proc
+mountpoint -q /sys || mount -t sysfs sysfs /sys || platform_fail platform_mount_sys
+mountpoint -q /dev || mount -t devtmpfs devtmpfs /dev || platform_fail platform_mount_dev
+mkdir -p /run || platform_fail platform_create_run
+mountpoint -q /run || mount -t tmpfs -o mode=755,nosuid,nodev tmpfs /run || platform_fail platform_mount_run
+# A 9p virtio tag has one transport channel. Run the script from tmpfs so its
+# own file descriptor cannot keep that channel busy when normal init remounts.
+if [ "$0" != /run/vstab-platform-init ]; then
+    /bin/busybox cp /mnt/vstab-boot/platform-init /run/vstab-platform-init || platform_fail platform_copy_init
+    exec /bin/busybox sh /run/vstab-platform-init
+fi
+/opt/code-server/lib/node - <<'JS'
+'use strict';
+const fs = require('node:fs');
+const base = '/mnt/vstab-boot';
+const expected = JSON.parse(fs.readFileSync(base + '/platform-update.json', 'utf8'));
+require(base + '/platform-update.cjs').boot({expected, archive: base + '/platform-update.tar.gz', archiveSha256: expected.archiveSha256, manifestSha256: expected.manifestSha256})
+  .then(result => process.stdout.write('VSTAB_PLATFORM_READY ' + JSON.stringify(result) + '\n'))
+  .catch(error => { process.stderr.write('VSTAB_LINUX_ERROR ' + JSON.stringify({schema: 1, code: String(error.message).replace(/[^a-zA-Z0-9_:-]/g, '_').slice(0, 200)}) + '\n'); process.exitCode = 1; });
+JS
+if [ "$?" -ne 0 ]; then
+    sync
+    /bin/busybox poweroff -f
+    exit 1
+fi
+/bin/busybox umount /mnt/vstab-boot || platform_fail platform_unmount_boot
+exec /sbin/vstab-init

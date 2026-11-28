@@ -218,13 +218,14 @@ final class LocalRuntimeManager {
             config(config, "VSTAB_CONTROL_TOKEN_B64", controlToken);
             File bootFile = new File(bootstrap, "bootstrap.env");
             Files.write(bootFile.toPath(), config.toString().getBytes(StandardCharsets.UTF_8)); Os.chmod(bootFile.getAbsolutePath(), 0600);
+            LinuxPlatformBoot platform = LinuxPlatformBoot.prepare(context, bootstrap, () -> check(operation));
             int sshPort = freePort(), editorPort = freePort();
             check(operation);
             publish(operation, "Starting Linux…");
             activeEnvironmentId = selection.environmentId();
             if (LinuxEnvironmentStore.TERMUX.equals(selection.provider())) {
                 activeTermuxAbi = abi;
-                startTermux(guest, abi, bootstrap, machine, controlToken, sshPort, editorPort);
+                startTermux(guest, abi, bootstrap, machine, controlToken, sshPort, editorPort, platform);
             } else {
                 activeBootstrap = bootstrap;
                 File executable = new File(context.getApplicationInfo().nativeLibraryDir, host.getString("executable"));
@@ -248,6 +249,7 @@ final class LocalRuntimeManager {
             JSONObject report = bootReport;
             if (report == null || !selection.environmentId().equals(report.getString("environmentId"))) throw new IOException("The Linux machine identity did not match.");
             connectGuest(keys, sshPort, report.getJSONObject("sshHostKey"));
+            LinuxPlatformUpdate.verify(context, ssh, report, environment, () -> check(operation));
             if (gateway != null && !selection.environmentId().equals(gatewayEnvironmentId)) {
                 gateway.close(); gateway = null; gatewayEnvironmentId = null;
             }
@@ -269,6 +271,9 @@ final class LocalRuntimeManager {
             ConnectionController.Ready completed = new ConnectionController.Ready(origin, origin + "/?folder=" + encode(folder), profile,
                     report.optString("codeVersion", "1.146.0"), report.optString("serverVersion", "4.146.0"), "/home/developer", folder, 3000, cookies, true);
             completed.environmentProvider = selection.provider(); completed.environmentId = selection.environmentId(); completed.directLoopback = false;
+            JSONObject capabilities = report.optJSONObject("capabilities");
+            completed.localProcessHost = capabilities != null && capabilities.optBoolean("localProcessHost");
+            completed.editorCoreSha256 = report.optString("editorCoreSha256", "");
             JSONObject proof = new JSONObject().put("status", "ready").put("platform", "linux").put("architecture", abi)
                     .put("provider", selection.provider()).put("environmentId", selection.environmentId()).put("guest", report)
                     .put("extensionSpecificAdapters", 0).put("engineSubstitutions", 0);
@@ -303,7 +308,7 @@ final class LocalRuntimeManager {
                 "-no-user-config", "-nodefaults", "-display", "none", "-accel", "tcg", "-machine", guest.optString("guestMachine", "q35"),
                 "-cpu", guest.optString("guestCpu", "max"), "-m", "1024", "-smp", "2", "-kernel", kernel.getAbsolutePath()));
         if (initrd != null) args.addAll(Arrays.asList("-initrd", initrd.getAbsolutePath()));
-        args.addAll(Arrays.asList("-append", guest.getString("kernelArguments"), "-drive", "if=none,id=system,file=" + qemuPath(disk) + ",format=raw",
+        args.addAll(Arrays.asList("-append", LinuxPlatformBoot.kernelArguments(guest.getString("kernelArguments")), "-drive", "if=none,id=system,file=" + qemuPath(disk) + ",format=raw",
                 "-device", "virtio-blk-pci,drive=system", "-netdev", "user,id=net0,hostfwd=tcp:127.0.0.1:" + sshPort + "-:22,hostfwd=tcp:127.0.0.1:" + editorPort + "-:3000",
                 "-device", "virtio-net-pci,netdev=net0,romfile=", "-fsdev", "local,id=bootstrap,path=" + qemuPath(bootstrap) + ",security_model=none,readonly=on",
                 "-device", "virtio-9p-pci,fsdev=bootstrap,mount_tag=vstab-bootstrap", "-object", "rng-random,id=rng0,filename=/dev/urandom",
@@ -492,11 +497,12 @@ final class LocalRuntimeManager {
         activeEnvironmentId = null;
     }
 
-    private void startTermux(JSONObject guest, String abi, File bootstrap, File machine, String token, int sshPort, int editorPort) throws Exception {
+    private void startTermux(JSONObject guest, String abi, File bootstrap, File machine, String token, int sshPort, int editorPort, LinuxPlatformBoot platform) throws Exception {
         final int operation = generation.get();
         controls.exportAsset("kernel", guest.getString("kernelAsset"));
         if (guest.has("initrdAsset")) controls.exportAsset("initrd", guest.getString("initrdAsset"));
         controls.exportAsset("disk", guest.getString("diskAsset")); controls.exportFile("bootstrap", new File(bootstrap, "bootstrap.env"));
+        for (Map.Entry<String, File> entry : platform.files.entrySet()) controls.exportFile(entry.getKey(), entry.getValue());
         StringBuilder spec = new StringBuilder();
         config(spec, "SCHEMA", "1"); config(spec, "KERNEL_SHA256", guest.getString("kernelSha256"));
         config(spec, "CODE_VERSION", guest.getString("codeVersion")); config(spec, "SERVER_VERSION", guest.getString("serverVersion"));
@@ -507,6 +513,10 @@ final class LocalRuntimeManager {
         config(spec, "DISK_UNPACKED_SHA256", guest.getString("diskUnpackedSha256"));
         config(spec, "DISK_COMPRESSION", guest.optString("diskCompression", "gzip"));
         config(spec, "KERNEL_ARGS_B64", Base64.getEncoder().encodeToString(guest.getString("kernelArguments").getBytes(StandardCharsets.UTF_8)));
+        config(spec, "PLATFORM_INIT_SHA256", platform.hashes.get("platform-init"));
+        config(spec, "PLATFORM_UPDATER_SHA256", platform.hashes.get("platform-updater"));
+        config(spec, "PLATFORM_MANIFEST_SHA256", platform.hashes.get("platform-manifest"));
+        config(spec, "PLATFORM_ARCHIVE_SHA256", platform.hashes.get("platform-archive"));
         config(spec, "QEMU_MEMORY_MIB", "1024"); config(spec, "QEMU_SMP", "2");
         File specification = new File(machine, "termux-spec"); Files.write(specification.toPath(), spec.toString().getBytes(StandardCharsets.UTF_8));
         controls.exportFile("termux-spec", specification);
@@ -576,7 +586,7 @@ final class LocalRuntimeManager {
     private static List<String> authenticate(String origin, String password, String gatewayCookie) throws Exception {
         HttpURLConnection http = (HttpURLConnection) new URL(origin + "/login").openConnection();
         try {
-            http.setConnectTimeout(15000); http.setReadTimeout(15000); http.setInstanceFollowRedirects(false);
+            http.setConnectTimeout(15000); http.setReadTimeout(60000); http.setInstanceFollowRedirects(false);
             http.setRequestMethod("POST"); http.setDoOutput(true); http.setRequestProperty("Content-Type", "application/x-www-form-urlencoded");
             http.setRequestProperty("Origin", origin); http.setRequestProperty("Cookie", gatewayCookie);
             byte[] body = ("password=" + encode(password) + "&base=%2F").getBytes(StandardCharsets.UTF_8);
