@@ -7,7 +7,6 @@ const net = require('node:net');
 const {growRootDisk} = require('./disk-growth.cjs');
 const {startDnsRelay} = require('./dns-relay.cjs');
 const {spawn, spawnSync} = require('node:child_process');
-const HOME = '/home/developer';
 const NODE = '/opt/code-server/lib/node';
 const children = new Set();
 let stopping = false;
@@ -22,6 +21,29 @@ function write(filename, value, mode = 0o600, owner = false) {
   fs.mkdirSync(path.dirname(filename), {recursive: true, mode: 0o700});
   fs.writeFileSync(filename, value, {mode}); fs.chmodSync(filename, mode);
   if (owner) fs.chownSync(filename, 1000, 1000);
+}
+function prepareLocalAccount(options = {}) {
+  const read = options.read || (filename => fs.readFileSync(filename, 'utf8'));
+  const execute = options.run || run;
+  const save = options.write || write;
+  const passwd = read('/etc/passwd').trim().split('\n').map(line => line.split(':'));
+  const groups = read('/etc/group').trim().split('\n').map(line => line.split(':'));
+  const users = passwd.filter(record => record[2] === '1000');
+  const primary = groups.filter(record => record[2] === '1000');
+  const user = users[0], group = primary[0];
+  if (users.length !== 1 || primary.length !== 1 || !['developer', 'dev'].includes(user[0])
+      || user[3] !== '1000' || !['/home/developer', '/home/dev'].includes(user[5])
+      || !['developer', 'dev'].includes(group[0])
+      || passwd.some(record => record[0] === 'dev' && record !== user)
+      || groups.some(record => record[0] === 'dev' && record !== group)) throw Error('local_account_conflict');
+  // Rename only the login/group before any user process starts. Keep UID/GID
+  // and the installed home path, so projects, extensions and saved paths survive.
+  // Each step is idempotent, including a boot interrupted between the renames.
+  if (group[0] === 'developer') execute('/usr/sbin/groupmod', ['--new-name', 'dev', 'developer']);
+  if (user[0] === 'developer') execute('/usr/sbin/usermod', ['--login', 'dev', 'developer']);
+  // Retain the existing managed filename when upgrading an installed guest.
+  save('/etc/sudoers.d/vstab-developer', 'dev ALL=(ALL:ALL) NOPASSWD: ALL\n', 0o440);
+  return {username: 'dev', home: user[5]};
 }
 function decode(value, required = false) {
   if (!value) { if (required) throw Error('bootstrap_value_missing'); return ''; }
@@ -124,6 +146,8 @@ function watchStopRequest(environmentId, stopGuest = stop, options = {}) {
 async function main() {
   // Recover a staged platform-only update before any editor process starts.
   if (fs.existsSync('/usr/local/lib/vstab/platform-update.cjs')) require('./platform-update.cjs').recover();
+  const account = prepareLocalAccount();
+  const HOME = account.home;
   const source = fs.readFileSync('/run/vstab-bootstrap/bootstrap.env', 'utf8');
   if (Buffer.byteLength(source) > 2 * 1024 * 1024) throw Error('bootstrap_too_large');
   const config = Object.create(null);
@@ -146,12 +170,12 @@ async function main() {
   write('/run/vstab/machine-authorized-keys', publicKey + '\n', 0o644);
   // Unlock the account using an unknown random password; SSH password and
   // keyboard-interactive authentication remain disabled independently.
-  run('/usr/sbin/chpasswd', [], 'developer:' + crypto.randomBytes(48).toString('base64') + '\n');
+  run('/usr/sbin/chpasswd', [], account.username + ':' + crypto.randomBytes(48).toString('base64') + '\n');
   run('/usr/bin/ssh-keygen', ['-A']);
   write('/etc/ssh/sshd_config', ['Port 22', 'ListenAddress 0.0.0.0', 'ListenAddress ::',
     'HostKey /etc/ssh/ssh_host_ed25519_key', 'PermitRootLogin no', 'PasswordAuthentication no',
     'KbdInteractiveAuthentication no', 'PubkeyAuthentication yes', 'UsePAM no', 'PermitEmptyPasswords no',
-    'AllowUsers developer', 'AuthorizedKeysFile /run/vstab/machine-authorized-keys', 'AllowTcpForwarding yes',
+    'AllowUsers ' + account.username, 'AuthorizedKeysFile /run/vstab/machine-authorized-keys', 'AllowTcpForwarding yes',
     'GatewayPorts no', 'Subsystem sftp internal-sftp', 'PrintMotd no', 'LogLevel ERROR', ''].join('\n'));
   const control = {host: config.VSTAB_CONTROL_HOST || '10.0.2.2', port: number(config.VSTAB_CONTROL_PORT), token: decode(config.VSTAB_CONTROL_TOKEN_B64)};
   fs.mkdirSync(HOME + '/.config/vstab', {recursive: true, mode: 0o700});
@@ -208,7 +232,7 @@ async function main() {
     // spending emulated CPU compressing local filesystem and editor traffic.
     '--vscode-option', 'disable-websocket-compression',
     '--user-data-dir', HOME + '/.local/share/vstab/user-data', '--extensions-dir', HOME + '/.local/share/vstab/extensions', HOME + '/workspaces/default'],
-    {uid: 1000, gid: 1000, cwd: HOME, env: {HOME, USER: 'developer', LOGNAME: 'developer', SHELL: '/bin/bash',
+    {uid: 1000, gid: 1000, cwd: HOME, env: {HOME, USER: account.username, LOGNAME: account.username, SHELL: '/bin/bash',
       PATH: '/usr/local/bin:/usr/bin:/bin', LANG: 'C.UTF-8', TERM: 'xterm-256color', BROWSER: '/usr/local/bin/xdg-open'}, stdio: ['ignore', log, log]});
   const sshd = launch('/usr/sbin/sshd', ['-D', '-e'], {stdio: ['ignore', 'ignore', 'inherit']});
   let ready = false;
@@ -222,7 +246,7 @@ async function main() {
   if (!ready) throw Error('editor_not_ready');
   const [type, key] = fs.readFileSync('/etc/ssh/ssh_host_ed25519_key.pub', 'utf8').trim().split(/\s+/);
   const manifest = JSON.parse(fs.readFileSync('/usr/local/share/vstab/guest-build.json', 'utf8'));
-  console.log('VSTAB_LINUX_READY ' + JSON.stringify({schema: 1, environmentId, sshPort: 22, editorPort: 3000,
+  console.log('VSTAB_LINUX_READY ' + JSON.stringify({schema: 1, environmentId, username: account.username, home: HOME, sshPort: 22, editorPort: 3000,
     sshHostKey: {type, key}, backendPid: server.pid, codeVersion: manifest.codeVersion, serverVersion: manifest.serverVersion,
     guestBuildId: manifest.guestBuildId, editorCoreSha256: manifest.editorCoreSha256,
     platformApiVersion: manifest.platformApiVersion, dataSchemaVersion: manifest.dataSchemaVersion,
@@ -238,7 +262,7 @@ async function stop() {
   run('/bin/sync', []);
   spawnSync('/bin/busybox', ['poweroff', '-f']);
 }
-module.exports = {watchStopRequest, createEditorHealthCheck};
+module.exports = {watchStopRequest, createEditorHealthCheck, prepareLocalAccount};
 if (require.main === module) {
   for (const signal of ['SIGTERM', 'SIGINT', 'SIGPWR']) process.on(signal, () => { void stop(); });
   main().catch(error => {

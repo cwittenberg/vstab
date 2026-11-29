@@ -28,9 +28,7 @@ final class AndroidBrokerStorage {
     private static final AtomicLong STAGED = new AtomicLong();
     private static final long MAX_STAGED = 1024L * 1024 * 1024;
     private static String stagingPool;
-    // Linux UAPI values on the supported aarch64/x86_64 ABIs. O_DIRECTORY is
-    // not exported by Android's public OsConstants API.
-    private static final int O_DIRECTORY = 0x10000;
+    // O_PATH has the same Linux UAPI value on the supported aarch64/x86_64 ABIs.
     private static final int O_PATH = 0x200000;
     private static AndroidFileBroker.Failure failure(int errno) { return new AndroidFileBroker.Failure(errno, "Filesystem operation unavailable."); }
     private static AndroidFileBroker.Failure failure(ErrnoException error) { return failure(error.errno); }
@@ -48,6 +46,20 @@ final class AndroidBrokerStorage {
     private static ParcelFileDescriptor own(FileDescriptor descriptor) throws Exception {
         try { return ParcelFileDescriptor.dup(descriptor); } finally { Os.close(descriptor); }
     }
+    private static ParcelFileDescriptor openDirectory(String path) throws Exception {
+        // O_DIRECTORY is absent from Android's public API and differs by ABI.
+        // Check the opened descriptor itself so replacement/symlink races cannot
+        // change the directory we use. NONBLOCK also avoids waiting on a FIFO.
+        ParcelFileDescriptor descriptor = own(Os.open(path, OsConstants.O_RDONLY
+                | OsConstants.O_NOFOLLOW | OsConstants.O_CLOEXEC | OsConstants.O_NONBLOCK, 0));
+        boolean directory = false;
+        try {
+            if (!OsConstants.S_ISDIR(Os.fstat(descriptor.getFileDescriptor()).st_mode))
+                throw failure(OsConstants.ENOTDIR);
+            directory = true;
+            return descriptor;
+        } finally { if (!directory) descriptor.close(); }
+    }
     private static String proc(ParcelFileDescriptor descriptor) { return "/proc/self/fd/" + descriptor.getFd(); }
 
     private static final class Parent implements Closeable {
@@ -62,8 +74,7 @@ final class AndroidBrokerStorage {
         private boolean closed;
         Directory(File root) throws Exception {
             this.root = root;
-            try { descriptor = own(Os.open(root.getAbsolutePath(), OsConstants.O_RDONLY | O_DIRECTORY
-                    | OsConstants.O_NOFOLLOW | OsConstants.O_CLOEXEC, 0)); }
+            try { descriptor = openDirectory(root.getAbsolutePath()); }
             catch (ErrnoException error) { throw failure(error); }
         }
         @Override public synchronized void checkAccess(boolean write) throws Exception { if (closed) throw failure(116); }
@@ -75,8 +86,7 @@ final class AndroidBrokerStorage {
                 String[] parts = value.isEmpty() ? new String[]{"."} : value.split("/");
                 for (int i = 0; i < parts.length - 1; i++) {
                     ParcelFileDescriptor next;
-                    try { next = own(Os.open(proc(current) + "/" + parts[i], OsConstants.O_RDONLY | O_DIRECTORY
-                            | OsConstants.O_NOFOLLOW | OsConstants.O_CLOEXEC, 0)); }
+                    try { next = openDirectory(proc(current) + "/" + parts[i]); }
                     catch (ErrnoException error) { throw failure(error); }
                     current.close(); current = next;
                 }
@@ -88,8 +98,7 @@ final class AndroidBrokerStorage {
             catch (ErrnoException error) { throw failure(error); }
         }
         @Override public List<AndroidFileBroker.Entry> list(String value) throws Exception {
-            try (Parent p = parent(value); ParcelFileDescriptor directory = own(Os.open(p.path(), OsConstants.O_RDONLY
-                    | O_DIRECTORY | OsConstants.O_NOFOLLOW | OsConstants.O_CLOEXEC, 0));
+            try (Parent p = parent(value); ParcelFileDescriptor directory = openDirectory(p.path());
                     DirectoryStream<Path> children = Files.newDirectoryStream(Paths.get(proc(directory)))) {
                 List<AndroidFileBroker.Entry> result = new ArrayList<>();
                 for (Path child : children) {

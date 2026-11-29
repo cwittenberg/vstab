@@ -28,6 +28,29 @@ public final class AndroidFileBrokerStorageTest {
         catch (AndroidFileBroker.Failure failure) { for (int errno : expected) if (errno == failure.errno) return; throw failure; }
     }
     private static byte[] bytes(String value) { return value.getBytes(StandardCharsets.UTF_8); }
+    @Test public void directoryAnchorsSupportNestedAccessAndRejectFilesAndLinks() throws Exception {
+        File base = new File(context.getCacheDir(), "broker-directories-" + UUID.randomUUID());
+        assertTrue(base.mkdirs());
+        File regular = new File(base, "regular");
+        Files.write(regular.toPath(), bytes("not a directory"));
+        denied(() -> AndroidBrokerStorage.directory(regular), 20);
+        File link = new File(base, "link");
+        Os.symlink(base.getAbsolutePath(), link.getAbsolutePath());
+        denied(() -> AndroidBrokerStorage.directory(link), 20, 40);
+        try (AndroidFileBroker.Store store = AndroidBrokerStorage.directory(base)) {
+            store.mkdir("nested", 0700);
+            store.mkdir("nested/child", 0700);
+            try (AndroidFileBroker.FileHandle file = store.open("nested/child/value", true, true, true, true, false, 0600)) {
+                file.write(0, bytes("directory access works"));
+                assertArrayEquals(bytes("directory access works"), file.read(0, 128));
+            }
+            assertEquals("child", store.list("nested").get(0).name);
+            assertEquals("value", store.list("nested/child").get(0).name);
+            denied(() -> store.list("regular"), 20);
+            denied(() -> store.list("link"), 20, 40);
+            denied(() -> { store.mkdir("regular/child", 0700); return null; }, 20);
+        }
+    }
     @Test public void rawDescriptorsKeepModesAndExclusiveLocksAndRejectEscapingSymlinks() throws Exception {
         File base = new File(context.getCacheDir(), "broker-raw-" + UUID.randomUUID());
         File export = new File(base, "export"), outside = new File(base, "outside");

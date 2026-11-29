@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -19,6 +20,15 @@ RELEASE = runpy.run_path(str(ROOT / 'tools/build-android-release.py'))
 NDK = Path(os.environ.get('ANDROID_NDK_HOME',
     '/mnt/data2/webexe/.codex-test-artifacts/android-gateway-20261028/sdk/ndk/28.2.13676358'))
 BIN = NDK / 'toolchains/llvm/prebuilt/linux-x86_64/bin'
+
+
+class ReleaseSymbolRequirement(unittest.TestCase):
+    def test_release_cannot_disable_symbols_before_signing_or_building(self):
+        with mock.patch.dict(os.environ, {'VSTAB_REQUIRE_NATIVE_SYMBOLS': '0'}, clear=True), \
+                mock.patch('subprocess.run') as launch:
+            with self.assertRaisesRegex(ValueError, 'mandatory for every release'):
+                RELEASE['build']()
+            launch.assert_not_called()
 
 
 class NativeSymbolPolicy(unittest.TestCase):

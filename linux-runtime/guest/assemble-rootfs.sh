@@ -38,11 +38,11 @@ install -m 644 /guest-src/disk-growth.cjs /usr/local/lib/vstab/disk-growth.cjs
 install -m 644 /guest-src/dns-relay.cjs /usr/local/lib/vstab/dns-relay.cjs
 install -m 755 /guest-src/xdg-open /usr/local/bin/xdg-open
 ln -sf /opt/code-server/lib/node /usr/local/bin/node
-useradd --create-home --uid 1000 --shell /bin/bash developer
-printf 'developer ALL=(ALL:ALL) NOPASSWD: ALL\n' > /etc/sudoers.d/vstab-developer
+useradd --create-home --uid 1000 --shell /bin/bash dev
+printf 'dev ALL=(ALL:ALL) NOPASSWD: ALL\n' > /etc/sudoers.d/vstab-developer
 chmod 440 /etc/sudoers.d/vstab-developer
-mkdir -p /home/developer/workspaces /run/sshd /mnt/android
-chown -R 1000:1000 /home/developer
+mkdir -p /home/dev/workspaces /run/sshd /mnt/android
+chown -R 1000:1000 /home/dev
 printf 'user_allow_other\n' > /etc/fuse.conf
 printf 'vstab-linux\n' > /etc/hostname
 printf '127.0.0.1 localhost\n127.0.1.1 vstab-linux\n::1 localhost ip6-localhost\n' > /etc/hosts

@@ -23,12 +23,11 @@ and writes `dist/vstab-0.2.0-5-arm64-v8a.aab`,
 Upload the `.aab` to Google Play; use the `.apk` for direct installation.
 Building does not publish the app.
 
-Releases include the R8 mapping and a `.native-symbol-coverage.json` report.
-The pinned, pre-stripped QEMU build is accepted with native symbol coverage
-reported as unavailable. Google Play's native crash symbols are optional;
-`.native-debug-symbols.zip` is produced only when genuine matching symbols exist.
-Use `--require-native-symbols` or `VSTAB_REQUIRE_NATIVE_SYMBOLS=1` to require full
-coverage and fail the build when symbols are missing.
+Every release requires genuine matching native symbols. Missing or mismatched
+symbols fail both bundle and APK release builds. Signed bundles embed the native
+symbols and R8 mapping; the release script also exports
+`.native-debug-symbols.zip`, `.mapping.txt` and a `.native-symbol-coverage.json`
+report. Native symbol coverage cannot be disabled for a release.
 The Gradle report is `android/app/build/reports/native-symbols-release.json`.
 
 Signing defaults to the owner-only configuration at
@@ -57,6 +56,17 @@ generated classes retain the `app.vstab` namespace; the launcher component is
 - Use the terminal for Node.js, Bash, Git and npm.
 - Use **vstab: Open Shared Folder...** for an Android folder, or **Open with → VStab** for a file.
 - Editing and installed local tools work offline. Downloads and cloud services need a connection.
+
+The local environment is Debian 13. Its terminal runs as `dev`; use `sudo`
+to manage Linux packages:
+
+```sh
+sudo apt update
+sudo apt upgrade
+sudo apt install <package>
+```
+
+Replace `<package>` with a package name, for example `hello`.
 
 ## Remote SSH
 

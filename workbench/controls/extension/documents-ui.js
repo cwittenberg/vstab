@@ -1,6 +1,10 @@
 'use strict';
 
-function registerDocumentCommands(vscode, context, native, beforeNavigate = async () => true) {
+function registerDocumentCommands(vscode, context, native, beforeNavigate = async () => true, {localWindow = false} = {}) {
+  const storageContext = 'vstab.files.localWorkspace';
+  const localWorkspace = state => localWindow && state?.local === true;
+  const setStorageContext = state => vscode.commands.executeCommand('setContext', storageContext, localWorkspace(state));
+  void setStorageContext(null);
   const remoteUri = path => {
     // File changes are matched by full URI identity. The resolved workbench can
     // use localhost:port even though its bootstrap resolver is named "remote".
@@ -15,6 +19,25 @@ function registerDocumentCommands(vscode, context, native, beforeNavigate = asyn
     catch (error) { if (error.code !== 'Cancelled') await vscode.window.showErrorMessage(error.message); }
   };
   const register = (name, action) => context.subscriptions.push(vscode.commands.registerCommand(name, guarded(action)));
+  register('vstab.files.connectAndroidStorage', async () => {
+    if (!localWorkspace(await native.request('documents.getState'))) return;
+    const result = await native.request('files.connectAndroidStorage');
+    if (result?.granted !== true) return;
+    const mountPath = '/mnt/android/shared';
+    if (result.mountPath !== mountPath || result.mounted === false) {
+      await vscode.window.showInformationMessage('Android storage access is allowed. Restart Linux to finish connecting it.');
+      return;
+    }
+    const action = await vscode.window.showInformationMessage(
+      'Android storage is available at ' + mountPath + '. Downloads: ' + mountPath + '/Download.',
+      'Copy path', 'Open in terminal');
+    if (action === 'Copy path') await vscode.env.clipboard.writeText(mountPath);
+    else if (action === 'Open in terminal' && localWorkspace(await native.request('documents.getState'))) {
+      const terminal = vscode.window.createTerminal({name: 'Android storage'});
+      terminal.show();
+      terminal.sendText("cd -- '" + mountPath + "'", true);
+    }
+  });
   for (const [command, method] of [['vstab.documents.openFolder', 'documents.pickFolder'], ['vstab.documents.openFile', 'documents.pickFile']]) {
     register(command, async () => {
       const state = await native.request(method);
@@ -59,6 +82,7 @@ function registerDocumentCommands(vscode, context, native, beforeNavigate = asyn
     checking = true;
     try {
       const state = await native.request('documents.getState');
+      await setStorageContext(state);
       const folder = vscode.workspace.workspaceFolders?.[0]?.uri.path;
       if (!state.local || folder !== state.folderPath) { status.hide(); return; }
       const conflicts = state.conflicts?.length || 0;

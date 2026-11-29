@@ -16,12 +16,14 @@ def signingReady = signingNames.every { System.getenv(it) }
 if (signingNames.any { System.getenv(it) } && !signingReady) {
     throw new GradleException('All four ANDROID signing variables must be provided together')
 }
-def releaseVersionCode = System.getenv('VSTAB_VERSION_CODE') ?: '14'
+def releaseVersionCode = System.getenv('VSTAB_VERSION_CODE') ?: '15'
 def releaseVersionName = System.getenv('VSTAB_VERSION_NAME') ?: '0.2.1'
 def runtimeAbi = System.getenv('VSTAB_RUNTIME_ABI') ?: 'arm64-v8a'
 def linuxHostAssets = file(System.getenv('VSTAB_LINUX_ASSETS') ?: '../../.local/linux-runtime/assets')
 def linuxGuestAssets = file(System.getenv('VSTAB_LINUX_ASSETS') ?: '../../.local/linux-runtime/guest/assets')
 def workbenchAssets = file(System.getenv('VSTAB_WORKBENCH_ASSETS') ?: '../../.local/workbench-local-process-assets')
+def linuxHostLibraries = file(System.getenv('VSTAB_LINUX_JNI_LIBS') ?: '../../.local/linux-runtime/jniLibs')
+def linuxHostSymbols = file(System.getenv('VSTAB_LINUX_SYMBOLS') ?: '../../.local/linux-runtime/unstripped')
 if (!(runtimeAbi in ['arm64-v8a', 'x86_64'])) {
     throw new GradleException('VSTAB_RUNTIME_ABI must be arm64-v8a or x86_64')
 }
@@ -133,10 +135,10 @@ def prepareLocalRuntimeAssets = tasks.register('prepareLocalRuntimeAssets', Sync
     }
 }
 def prepareLocalRuntimeLibraries = tasks.register('prepareLocalRuntimeLibraries', Sync) {
-    from('../../.local/linux-runtime/jniLibs') { include "${runtimeAbi}/libqemu-system.so" }
+    from(linuxHostLibraries) { include "${runtimeAbi}/libqemu-system.so" }
     into(layout.buildDirectory.dir('generated/localRuntimeLibraries'))
     doFirst {
-        if (!file("../../.local/linux-runtime/jniLibs/${runtimeAbi}/libqemu-system.so").isFile()) {
+        if (!new File(linuxHostLibraries, "${runtimeAbi}/libqemu-system.so").isFile()) {
             throw new GradleException("Build the shared Linux machine host for ${runtimeAbi} first.")
         }
     }
@@ -156,24 +158,25 @@ androidComponents {
             inputs.file('../../scripts/prepare-android-native-symbols.py')
             dependsOn prepareLocalRuntimeLibraries
             inputs.dir(layout.buildDirectory.dir('generated/localRuntimeLibraries'))
-            inputs.files(fileTree('../../.local/linux-runtime/unstripped'))
+            inputs.files(fileTree(linuxHostSymbols))
             inputs.file(new File(linuxHostAssets, 'linux-runtime/host-manifest.json'))
             inputs.property('ndkVersion', android.ndkVersion)
-            inputs.property('requireNativeSymbols', System.getenv('VSTAB_REQUIRE_NATIVE_SYMBOLS') ?: '0')
+            inputs.property('requireNativeSymbols', true)
             workingDir '../..'
             doFirst {
-                def strict = System.getenv('VSTAB_REQUIRE_NATIVE_SYMBOLS') ?: '0'
-                if (!(strict in ['0', '1'])) throw new GradleException('VSTAB_REQUIRE_NATIVE_SYMBOLS must be 0 or 1')
                 def arguments = ['python3', 'scripts/prepare-android-native-symbols.py',
                     '--ndk', ndkDirectory.get().asFile.absolutePath,
                     '--jni-root', layout.buildDirectory.dir('generated/localRuntimeLibraries').get().asFile.absolutePath,
-                    '--unstripped-root', file('../../.local/linux-runtime/unstripped').absolutePath,
+                    '--unstripped-root', linuxHostSymbols.absolutePath,
                     '--output', outputDir.get().asFile.absolutePath,
                     '--report', coverageReport.get().asFile.absolutePath,
-                    '--allow-stripped-manifest', new File(linuxHostAssets, 'linux-runtime/host-manifest.json').absolutePath]
-                if (strict == '1') arguments.add('--require-symbols')
+                    '--allow-stripped-manifest', new File(linuxHostAssets, 'linux-runtime/host-manifest.json').absolutePath,
+                    '--require-symbols']
                 commandLine arguments
             }
+        }
+        tasks.configureEach {
+            if (name == "pre${variant.name.capitalize()}Build") { dependsOn symbols }
         }
         variant.artifacts.use(symbols).wiredWith { it.outputDir }
             .toAppendTo(MultipleArtifact.NATIVE_SYMBOL_TABLES.INSTANCE)

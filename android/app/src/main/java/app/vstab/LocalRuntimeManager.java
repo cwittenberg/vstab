@@ -36,6 +36,7 @@ final class LocalRuntimeManager {
         void onLocalRuntimeStatus(String message);
         void onLocalRuntimeReady(ConnectionController.Ready ready);
         void onLocalRuntimeFailure(String message);
+        default void onLocalRuntimeProgress(BootProgress.Snapshot progress) { }
         default void onLocalBrowserRequest(String url) { }
     }
     private final Context context;
@@ -45,6 +46,17 @@ final class LocalRuntimeManager {
     private final CopyOnWriteArrayList<Observer> observers = new CopyOnWriteArrayList<>();
     private final AtomicInteger generation = new AtomicInteger();
     private final ArrayDeque<String> tail = new ArrayDeque<>();
+    private final BootProgress progress = new BootProgress();
+    private boolean progressQueued;
+    private int progressOperation;
+    private final Runnable progressUpdate = () -> {
+        final int operation;
+        final BootProgress.Snapshot snapshot;
+        synchronized (progress) {
+            progressQueued = false; operation = progressOperation; snapshot = progress.snapshot();
+        }
+        if (operation == generation.get()) for (Observer observer : observers) observer.onLocalRuntimeProgress(snapshot);
+    };
     private volatile ConnectionController.Ready ready;
     private volatile boolean starting;
     private volatile String status = "Choose your Linux development environment.";
@@ -56,6 +68,7 @@ final class LocalRuntimeManager {
     private String gatewayEnvironmentId;
     private volatile LinuxControlServer controls;
     private volatile AndroidFileBroker files;
+    private volatile AndroidFileBroker sharedStorageBroker;
     private volatile JSONObject bootReport;
     private volatile String bootFailure;
     private volatile CountDownLatch bootReady;
@@ -68,9 +81,46 @@ final class LocalRuntimeManager {
         this.context = context.getApplicationContext(); selection = new LinuxEnvironmentStore(context);
     }
     ConnectionController.Ready current() { return ready; }
+    BootProgress.Snapshot startupProgress() { return progress.snapshot(); }
     boolean isStarting() { return starting; }
     boolean isConfigured() { return !selection.provider().isEmpty(); }
     String selectedProvider() { return selection.provider(); }
+    JSONObject androidStorageStatus() throws Exception {
+        return AndroidSharedStorage.status(context).put("mounted", files != null && sharedStorageBroker == files);
+    }
+    void exportAndroidSharedStorage(Consumer<JSONObject> success, Consumer<Exception> failure) {
+        updateAndroidSharedStorage(true, success, failure);
+    }
+    void refreshAndroidStorage(Consumer<JSONObject> success, Consumer<Exception> failure) {
+        updateAndroidSharedStorage(false, success, failure);
+    }
+    private void updateAndroidSharedStorage(boolean activate, Consumer<JSONObject> success, Consumer<Exception> failure) {
+        worker.execute(() -> {
+            try {
+                AndroidFileBroker broker = files;
+                if (!AndroidSharedStorage.isGranted(context)) {
+                    if (broker != null) broker.revoke(AndroidSharedStorage.ROOT_ID);
+                    sharedStorageBroker = null;
+                    if (activate) throw new SecurityException("Allow Android shared-storage access first.");
+                } else if (activate || AndroidSharedStorage.isEnabled(context)) {
+                    if (broker == null) throw new IllegalStateException("Open your local Linux workspace before connecting Android storage.");
+                    mountAndroidSharedStorage(broker);
+                    if (activate) AndroidSharedStorage.setEnabled(context, true);
+                }
+                JSONObject result = androidStorageStatus();
+                main.post(() -> success.accept(result));
+            } catch (Exception error) { main.post(() -> failure.accept(error)); }
+        });
+    }
+    private void mountAndroidSharedStorage(AndroidFileBroker broker) throws Exception {
+        if (sharedStorageBroker == broker) return;
+        broker.addRoot(AndroidSharedStorage.ROOT_ID, AndroidSharedStorage.MOUNT_PATH, false,
+                AndroidSharedStorage.open(context, () -> {
+                    sharedStorageBroker = null;
+                    broker.revoke(AndroidSharedStorage.ROOT_ID);
+                }));
+        sharedStorageBroker = broker;
+    }
     void exportAndroidFolder(String id, android.net.Uri source) {
         AndroidFileBroker broker = files;
         if (broker == null) return;
@@ -99,6 +149,7 @@ final class LocalRuntimeManager {
         observers.addIfAbsent(observer);
         main.post(() -> {
             if (!observers.contains(observer)) return;
+            observer.onLocalRuntimeProgress(progress.snapshot());
             if (ready != null) observer.onLocalRuntimeReady(ready);
             else if (failure != null) observer.onLocalRuntimeFailure(failure);
             else observer.onLocalRuntimeStatus(status);
@@ -109,6 +160,7 @@ final class LocalRuntimeManager {
         if (starting || ready != null) return;
         if (!isConfigured()) { failed(generation.get(), "Choose Termux or built-in Linux first."); return; }
         int operation = generation.incrementAndGet(); starting = true; failure = null;
+        progress.reset(); queueProgress(operation, true);
         synchronized (tail) { tail.clear(); }
         worker.execute(() -> launch(operation));
     }
@@ -120,6 +172,7 @@ final class LocalRuntimeManager {
             catch (RuntimeException error) { failed(operation, error.getMessage()); }
         });
         String message = "The Linux environment is stopped.";
+        progress.status(message); queueProgress(operation, true);
         failure = message;
         main.post(() -> { if (operation == generation.get()) for (Observer observer : observers) observer.onLocalRuntimeFailure(message); });
     }
@@ -200,6 +253,10 @@ final class LocalRuntimeManager {
             File sshHome = new File(context.getFilesDir(), "home/.ssh"); ensureDirectory(sshHome);
             Os.chmod(sshHome.getAbsolutePath(), 0700);
             files.addAppDirectory("ssh", "/mnt/android/app/ssh", sshHome, false);
+            if (AndroidSharedStorage.isEnabled(context) && AndroidSharedStorage.isGranted(context)) {
+                try { mountAndroidSharedStorage(files); }
+                catch (Exception unavailable) { sharedStorageBroker = null; }
+            }
             JSONObject fileConfiguration = files.manifest("10.0.2.2");
             bootReport = null; bootFailure = null; bootReady = new CountDownLatch(1);
             controls = new LinuxControlServer(context, controlToken, new LinuxControlServer.Handler() {
@@ -248,7 +305,10 @@ final class LocalRuntimeManager {
             if (bootFailure != null) throw new IOException(bootFailure);
             JSONObject report = bootReport;
             if (report == null || !selection.environmentId().equals(report.getString("environmentId"))) throw new IOException("The Linux machine identity did not match.");
-            connectGuest(keys, sshPort, report.getJSONObject("sshHostKey"));
+            LinuxGuestIdentity identity = LinuxGuestIdentity.fromReport(report);
+            publish(operation, "Connecting to Linux…");
+            connectGuest(keys, sshPort, report.getJSONObject("sshHostKey"), identity.username);
+            publish(operation, "Checking your workspace…");
             LinuxPlatformUpdate.verify(context, ssh, report, environment, () -> check(operation));
             if (gateway != null && !selection.environmentId().equals(gatewayEnvironmentId)) {
                 gateway.close(); gateway = null; gatewayEnvironmentId = null;
@@ -261,15 +321,16 @@ final class LocalRuntimeManager {
                 gatewayEnvironmentId = selection.environmentId();
             }
             gateway.selectLoopbackBackend(editorPort);
+            publish(operation, "Opening editor…");
             String origin = "http://localhost:" + gateway.port();
             List<String> cookies = authenticate(origin, password, gateway.requestCookie()); cookies.add(0, gateway.cookie());
             File previousDefault = new File(projects, "default");
             String[] previousFiles = previousDefault.list();
             String folder = previousFiles != null && previousFiles.length > 0
-                    ? "/mnt/android/app/workspaces/default" : "/home/developer/workspaces/default";
-            ConnectionController.Profile profile = new ConnectionController.Profile("127.0.0.1", sshPort, "developer", "", folder, null, "", selection.environmentId());
+                    ? "/mnt/android/app/workspaces/default" : identity.home + "/workspaces/default";
+            ConnectionController.Profile profile = new ConnectionController.Profile("127.0.0.1", sshPort, identity.username, "", folder, null, "", selection.environmentId());
             ConnectionController.Ready completed = new ConnectionController.Ready(origin, origin + "/?folder=" + encode(folder), profile,
-                    report.optString("codeVersion", "1.146.0"), report.optString("serverVersion", "4.146.0"), "/home/developer", folder, 3000, cookies, true);
+                    report.optString("codeVersion", "1.146.0"), report.optString("serverVersion", "4.146.0"), identity.home, folder, 3000, cookies, true);
             completed.environmentProvider = selection.provider(); completed.environmentId = selection.environmentId(); completed.directLoopback = false;
             JSONObject capabilities = report.optJSONObject("capabilities");
             completed.localProcessHost = capabilities != null && capabilities.optBoolean("localProcessHost");
@@ -317,7 +378,7 @@ final class LocalRuntimeManager {
     }
     private static String qemuPath(File file) { return file.getAbsolutePath().replace(",", ",,"); }
 
-    private void connectGuest(File keys, int port, JSONObject key) throws Exception {
+    private void connectGuest(File keys, int port, JSONObject key, String username) throws Exception {
         byte[] expected = Base64.getDecoder().decode(key.getString("key"));
         JSch client = new JSch(); client.addIdentity(keys.getAbsolutePath());
         client.setHostKeyRepository(new HostKeyRepository() {
@@ -329,7 +390,7 @@ final class LocalRuntimeManager {
             public HostKey[] getHostKey() { return new HostKey[0]; }
             public HostKey[] getHostKey(String host, String type) { return new HostKey[0]; }
         });
-        Session opened = client.getSession("developer", "127.0.0.1", port);
+        Session opened = client.getSession(username, "127.0.0.1", port);
         opened.setConfig("StrictHostKeyChecking", "yes"); opened.setConfig("PreferredAuthentications", "publickey");
         opened.setServerAliveInterval(15000); opened.setServerAliveCountMax(3); opened.connect(30000); ssh = opened;
         browserBridge = new LinuxBrowserBridge(new LinuxBrowserBridge.Transport() {
@@ -445,10 +506,17 @@ final class LocalRuntimeManager {
             if (marker >= 0) {
                 try {
                     JSONObject report = new JSONObject(line.substring(marker + 18));
-                    if (selection.environmentId().equals(report.optString("environmentId"))) { bootReport = report; CountDownLatch latch = bootReady; if (latch != null) latch.countDown(); }
+                    if (selection.environmentId().equals(report.optString("environmentId"))) {
+                        bootReport = report;
+                        consoleProgress(operation, line);
+                        CountDownLatch latch = bootReady; if (latch != null) latch.countDown();
+                    }
                 } catch (Exception ignored) { }
-            } else synchronized (tail) {
-                if (tail.size() >= 30) tail.removeFirst(); tail.add(line.substring(0, Math.min(line.length(), 1000)));
+            } else {
+                consoleProgress(operation, line);
+                synchronized (tail) {
+                    if (tail.size() >= 30) tail.removeFirst(); tail.add(line.substring(0, Math.min(line.length(), 1000)));
+                }
             }
         }
     }
@@ -493,6 +561,7 @@ final class LocalRuntimeManager {
             }
         }
         if (files != null) { files.close(); files = null; }
+        sharedStorageBroker = null;
         if (controls != null) { controls.close(); controls = null; }
         activeEnvironmentId = null;
     }
@@ -606,12 +675,33 @@ final class LocalRuntimeManager {
     }
     private void publish(int operation, String message) {
         if (operation != generation.get()) return; status = message;
+        synchronized (progress) {
+            if (operation != generation.get()) return;
+            if (progress.status(message)) queueProgress(operation, true);
+        }
         main.post(() -> { if (operation == generation.get()) for (Observer observer : observers) observer.onLocalRuntimeStatus(message); });
     }
     private void failed(int operation, String message) {
         if (operation != generation.get()) return; starting = false; ready = null; failure = message;
+        progress.status("Linux could not start."); queueProgress(operation, true);
         if (gateway != null) gateway.withdrawBackend();
         main.post(() -> { if (operation == generation.get()) for (Observer observer : observers) observer.onLocalRuntimeFailure(message); });
+    }
+    private void queueProgress(int operation, boolean immediate) {
+        synchronized (progress) {
+            if (operation != generation.get()) return;
+            if (progressQueued) {
+                if (!immediate) return;
+                main.removeCallbacks(progressUpdate);
+            }
+            progressQueued = true; progressOperation = operation;
+            main.postDelayed(progressUpdate, immediate ? 0L : 250L);
+        }
+    }
+    private void consoleProgress(int operation, String line) {
+        synchronized (progress) {
+            if (operation == generation.get() && starting && progress.console(line)) queueProgress(operation, false);
+        }
     }
     private synchronized void runtimeFailed(int operation, String message) {
         if (operation != generation.get() || ready == null) return;

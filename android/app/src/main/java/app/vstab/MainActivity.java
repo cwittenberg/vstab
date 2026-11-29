@@ -63,14 +63,22 @@ public class MainActivity extends Activity implements ConnectionController.Obser
     private String sharedMessage = "";
     private String sharedFailure = "";
     private final java.util.List<SharedDocumentManager.Listener> documentListeners = new java.util.ArrayList<>();
-    private static final int INK = Color.rgb(27, 39, 55);
-    private static final int SECONDARY = Color.rgb(75, 92, 113);
-    private static final int BLUE = Color.rgb(20, 101, 192);
+    private static final int BACKGROUND = Color.rgb(31, 31, 31);
+    private static final int SURFACE = Color.rgb(37, 37, 38);
+    private static final int INK = Color.rgb(232, 232, 232);
+    private static final int SECONDARY = Color.rgb(170, 170, 170);
+    private static final int BLUE = Color.rgb(0, 112, 196);
+    private static final int LINK = Color.rgb(117, 190, 255);
     private FrameLayout root;
     private ConnectionController connection;
     private LocalRuntimeManager runtime;
     private ConnectionController.Ready cachedLocalReady;
     private TextView runtimeStatus;
+    private TextView runtimeElapsed, runtimeLog;
+    private BootProgress.Snapshot runtimeProgress;
+    private long runtimeProgressReceivedAt;
+    private boolean runtimeStateFailed;
+    private final Runnable runtimeTicker = this::updateRuntimeElapsed;
     private SharedPreferences preferences;
     private EditText host, port, user, password, folder, passphrase;
     private Spinner auth;
@@ -164,6 +172,7 @@ public class MainActivity extends Activity implements ConnectionController.Obser
         }
         setContentView(root);
         useLightSystemBarIcons();
+        root.post(this::useLightSystemBarIcons);
         if (savedHosts != null) {
             configObserver = new android.os.FileObserver(savedHosts.config.configFile().getParentFile(),
                     android.os.FileObserver.CLOSE_WRITE | android.os.FileObserver.MOVED_TO
@@ -206,7 +215,16 @@ public class MainActivity extends Activity implements ConnectionController.Obser
         }
     }
 
+    @Override public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (hasFocus && root != null) {
+            useLightSystemBarIcons();
+            root.post(this::useLightSystemBarIcons);
+        }
+    }
+
     private void showConnect() {
+        clearRuntimeProgressViews();
         cancelSshPrompt();
         if (fileTransfers != null && web != null) fileTransfers.invalidate(web);
         formHostId = null;
@@ -218,14 +236,12 @@ public class MainActivity extends Activity implements ConnectionController.Obser
         web = null;
         root.removeAllViews();
         ScrollView scroll = new ScrollView(this);
-        scroll.setBackgroundColor(Color.rgb(245, 247, 250));
+        scroll.setBackgroundColor(BACKGROUND);
         scroll.setFillViewport(true);
         LinearLayout body = new LinearLayout(this);
         body.setOrientation(LinearLayout.VERTICAL);
         body.setGravity(Gravity.TOP | Gravity.CENTER_HORIZONTAL);
-        int wide = getResources().getDisplayMetrics().widthPixels;
-        int horizontal = Math.max(dp(24), (wide - dp(620)) / 2);
-        body.setPadding(horizontal, dp(28), horizontal, dp(24));
+        constrainContentWidth(scroll, body, 28, 24);
         scroll.addView(body, new ScrollView.LayoutParams(-1, -2));
         root.addView(scroll, new FrameLayout.LayoutParams(-1, -1));
 
@@ -371,6 +387,7 @@ public class MainActivity extends Activity implements ConnectionController.Obser
     }
 
     private void openWorkbench(ConnectionController.Ready ready) {
+        clearRuntimeProgressViews();
         if (ready == null) { openLocalWorkspace(); return; }
         if (ready.localRuntime && localFolderPath != null && !localFolderPath.equals(ready.folder)) {
             try { ready = localReady(ready, checkedLocalFolder(localFolderPath)); }
@@ -627,6 +644,7 @@ public class MainActivity extends Activity implements ConnectionController.Obser
     }
 
     private void showEnvironmentChoice() {
+        clearRuntimeProgressViews();
         if (!TermuxRuntimeHost.hasTermux(this)) {
             runtime.selectProvider(LinuxEnvironmentStore.BUNDLED); formOpen = false; openLocalWorkspace(); return;
         }
@@ -785,27 +803,113 @@ public class MainActivity extends Activity implements ConnectionController.Obser
     }
 
     private void showRuntimeState(String message, boolean failed) {
+        clearRuntimeProgressViews();
+        runtimeStateFailed = failed;
         active = null; localMode = true; formOpen = false; formRevision++;
         root.removeAllViews();
+        ScrollView scroll = new ScrollView(this);
+        scroll.setFillViewport(true); scroll.setBackgroundColor(BACKGROUND);
         LinearLayout loading = new LinearLayout(this);
-        loading.setOrientation(LinearLayout.VERTICAL); loading.setGravity(Gravity.CENTER);
-        loading.setPadding(dp(28), dp(28), dp(28), dp(28));
-        loading.setBackgroundColor(Color.rgb(31, 31, 31));
-        if (!failed) loading.addView(new ProgressBar(this), new LinearLayout.LayoutParams(dp(48), dp(48)));
-        runtimeStatus = text(message, 16, Color.WHITE);
-        runtimeStatus.setGravity(Gravity.CENTER); runtimeStatus.setTextIsSelectable(failed);
-        loading.addView(runtimeStatus, spaced(20));
+        loading.setOrientation(LinearLayout.VERTICAL); loading.setGravity(Gravity.CENTER_VERTICAL);
+        constrainContentWidth(scroll, loading, 32, 32);
+        TextView heading = text(failed ? "Couldn't open your workspace" : "Opening your workspace", 24, INK);
+        heading.setTypeface(null, Typeface.BOLD);
+        loading.addView(heading, width(-1));
+        LinearLayout phase = new LinearLayout(this);
+        phase.setGravity(Gravity.CENTER_VERTICAL);
+        runtimeStatus = text(message, 16, SECONDARY);
+        runtimeStatus.setTextIsSelectable(failed);
+        runtimeStatus.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        phase.addView(runtimeStatus, new LinearLayout.LayoutParams(0, -2, 1));
+        runtimeElapsed = text("", 13, SECONDARY);
+        runtimeElapsed.setTypeface(Typeface.MONOSPACE);
+        runtimeElapsed.setPadding(dp(16), 0, 0, 0);
+        phase.addView(runtimeElapsed, width(-2));
+        loading.addView(phase, spaced(12));
+        if (!failed) {
+            ProgressBar activity = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+            activity.setIndeterminate(true);
+            activity.setContentDescription("Workspace startup in progress");
+            activity.setIndeterminateTintList(ColorStateList.valueOf(LINK));
+            LinearLayout.LayoutParams bar = new LinearLayout.LayoutParams(-1, dp(3));
+            bar.topMargin = dp(20); loading.addView(activity, bar);
+        }
+        runtimeLog = text("", 13, SECONDARY);
+        runtimeLog.setTypeface(Typeface.MONOSPACE);
+        runtimeLog.setLineSpacing(dp(5), 1);
+        runtimeLog.setPadding(dp(16), dp(12), dp(16), dp(12));
+        runtimeLog.setMinHeight(dp(116));
+        runtimeLog.setTextIsSelectable(true);
+        GradientDrawable logSurface = new GradientDrawable();
+        logSurface.setColor(Color.rgb(24, 24, 24)); logSurface.setCornerRadius(dp(8));
+        runtimeLog.setBackground(logSurface);
+        loading.addView(runtimeLog, spaced(20));
+        if (!failed) {
+            TextView hint = text("Your workspace will open automatically.", 13, SECONDARY);
+            loading.addView(hint, spaced(12));
+        }
         if (failed) {
             Button retry = button("Retry local runtime", true);
             retry.setOnClickListener(view -> openLocalWorkspace()); loading.addView(retry, spaced(20));
-            Button ssh = button("Connect to SSH host", false);
-            ssh.setTextColor(Color.rgb(110, 180, 255)); ssh.setOnClickListener(view -> showConnect());
-            loading.addView(ssh, spaced(8));
             Button choose = button("Change development environment", false);
-            choose.setTextColor(Color.rgb(110, 180, 255));
             choose.setOnClickListener(view -> { runtime.stop(); showEnvironmentChoice(); }); loading.addView(choose, spaced(8));
         }
-        root.addView(loading, new FrameLayout.LayoutParams(-1, -1));
+        Button ssh = button("Connect over SSH", false);
+        ssh.setOnClickListener(view -> showConnect()); loading.addView(ssh, spaced(12));
+        scroll.addView(loading, new ScrollView.LayoutParams(-1, -2));
+        root.addView(scroll, new FrameLayout.LayoutParams(-1, -1));
+        runtimeProgress = runtime.startupProgress();
+        runtimeProgressReceivedAt = android.os.SystemClock.elapsedRealtime();
+        renderRuntimeProgress(false);
+        if (!failed) root.post(runtimeTicker);
+        else updateRuntimeElapsedText();
+    }
+
+    private void clearRuntimeProgressViews() {
+        if (root != null) root.removeCallbacks(runtimeTicker);
+        runtimeStatus = null; runtimeElapsed = null; runtimeLog = null;
+    }
+
+    private void constrainContentWidth(ScrollView scroll, LinearLayout content, int top, int bottom) {
+        content.setPadding(dp(24), dp(top), dp(24), dp(bottom));
+        scroll.addOnLayoutChangeListener((view, left, y, right, edge, oldLeft, oldTop, oldRight, oldBottom) -> {
+            int horizontal = Math.max(dp(24), (right - left - dp(620)) / 2);
+            if (content.getPaddingLeft() != horizontal || content.getPaddingRight() != horizontal)
+                content.setPadding(horizontal, dp(top), horizontal, dp(bottom));
+        });
+    }
+
+    private void renderRuntimeProgress(boolean updateStage) {
+        if (runtimeProgress == null || runtimeLog == null) return;
+        if (updateStage && !runtimeStateFailed && runtimeStatus != null) runtimeStatus.setText(runtimeProgress.stage);
+        StringBuilder lines = new StringBuilder();
+        java.util.List<BootProgress.Event> events = runtimeProgress.events;
+        for (int i = Math.max(0, events.size() - 6); i < events.size(); i++) {
+            BootProgress.Event event = events.get(i);
+            if (lines.length() > 0) lines.append('\n');
+            lines.append(runtimeTime(event.elapsedMs)).append("  ").append(event.message);
+        }
+        runtimeLog.setText(lines.toString());
+        updateRuntimeElapsedText();
+    }
+
+    private static String runtimeTime(long elapsedMs) {
+        long seconds = Math.max(0, elapsedMs) / 1000;
+        return String.format(java.util.Locale.ROOT, "%d:%02d", seconds / 60, seconds % 60);
+    }
+
+    private void updateRuntimeElapsedText() {
+        if (runtimeElapsed == null || runtimeProgress == null) return;
+        long elapsed = runtimeProgress.elapsedMs;
+        if (runtime.isStarting()) elapsed += android.os.SystemClock.elapsedRealtime() - runtimeProgressReceivedAt;
+        runtimeElapsed.setText(runtimeTime(elapsed));
+        runtimeElapsed.setContentDescription("Elapsed time " + runtimeTime(elapsed));
+    }
+
+    private void updateRuntimeElapsed() {
+        if (runtimeElapsed == null || active != null || formOpen || !runtime.isStarting()) return;
+        updateRuntimeElapsedText();
+        root.postDelayed(runtimeTicker, 1000);
     }
 
     private void shortcut(int key, int modifiers) {
@@ -1388,6 +1492,17 @@ public class MainActivity extends Activity implements ConnectionController.Obser
     @Override public void onLocalRuntimeStatus(String message) {
         if (active == null && !formOpen && runtimeStatus != null) runtimeStatus.setText(message);
     }
+    @Override public void onLocalRuntimeProgress(BootProgress.Snapshot progress) {
+        runtimeProgress = progress;
+        runtimeProgressReceivedAt = android.os.SystemClock.elapsedRealtime();
+        if (active == null && !formOpen) {
+            renderRuntimeProgress(true);
+            if (runtimeElapsed != null && !runtimeStateFailed && runtime.isStarting()) {
+                root.removeCallbacks(runtimeTicker);
+                root.post(runtimeTicker);
+            }
+        }
+    }
     @Override public void onLocalBrowserRequest(String url) {
         if (!isFinishing() && !isDestroyed() && hasWindowFocus() && active != null && active.localRuntime) {
             try { startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url))); }
@@ -1427,6 +1542,7 @@ public class MainActivity extends Activity implements ConnectionController.Obser
     }
 
     @Override protected void onDestroy() {
+        clearRuntimeProgressViews();
         cancelSshPrompt();
         if (fileTransfers != null) fileTransfers.close();
         if (connection != null) connection.unobserve(this);
@@ -1474,7 +1590,7 @@ public class MainActivity extends Activity implements ConnectionController.Obser
         input.setSingleLine(true); input.setMinHeight(dp(48));
         input.setPadding(dp(12), dp(10), dp(12), dp(10));
         GradientDrawable outline = new GradientDrawable();
-        outline.setColor(Color.WHITE); outline.setCornerRadius(dp(6)); outline.setStroke(dp(1), Color.rgb(156, 169, 186));
+        outline.setColor(SURFACE); outline.setCornerRadius(dp(6)); outline.setStroke(dp(1), Color.rgb(85, 85, 85));
         input.setBackground(outline);
         input.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
         return input;
@@ -1483,7 +1599,7 @@ public class MainActivity extends Activity implements ConnectionController.Obser
         Button button = new Button(this);
         button.setText(value); button.setAllCaps(false); button.setTextSize(14);
         button.setMinHeight(dp(48)); button.setMinimumWidth(dp(48));
-        button.setTextColor(primary ? Color.WHITE : BLUE);
+        button.setTextColor(primary ? Color.WHITE : LINK);
         if (primary) {
             button.setBackgroundTintList(ColorStateList.valueOf(BLUE));
             button.setTypeface(null, Typeface.BOLD);

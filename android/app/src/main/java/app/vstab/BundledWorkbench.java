@@ -147,6 +147,7 @@ final class BundledWorkbench {
         defaults.put("editor.editContext", false);
         applyLocalTerminalPrompt(defaults, session.localRuntime);
         configuration.put("configurationDefaults", defaults);
+        applyDarkAppearanceDefaults(configuration);
         configuration.put("vstabDirectLoopback", session.directLoopback);
         configuration.put("vstabEnvironmentProvider", session.environmentProvider);
         configuration.put("remoteAuthority", "remote");
@@ -188,15 +189,39 @@ final class BundledWorkbench {
                 .replace("{{BASE}}", ".");
         String originalEntry = "<script type=\"module\" src=\"" + base + "/out/vs/code/browser/workbench/workbench.js\"></script>";
         if (!html.contains(originalEntry)) throw new IllegalStateException("The bundled workbench startup entry is unexpected.");
-        return html.replace(originalEntry, "");
+        return darkStartupBackground(html.replace(originalEntry, ""));
+    }
+
+    static void applyDarkAppearanceDefaults(JSONObject configuration) throws org.json.JSONException {
+        JSONObject defaults = configuration.optJSONObject("configurationDefaults");
+        if (defaults == null) defaults = new JSONObject();
+        // Embedder defaults have lower precedence than saved VS Code user settings.
+        defaults.put("workbench.colorTheme", "Dark Modern");
+        defaults.put("workbench.preferredDarkColorTheme", "Dark Modern");
+        defaults.put("window.autoDetectColorScheme", false);
+        defaults.put("window.menuBarVisibility", "visible");
+        defaults.put("keyboard.dispatch", "keyCode");
+        configuration.put("configurationDefaults", defaults);
+        // VS Code restores its cached theme first; this seeds a fresh workspace
+        // while the selected theme's colors are still loading.
+        configuration.put("initialColorTheme", new JSONObject().put("themeType", "dark")
+                .put("colors", new JSONObject().put("editor.background", "#1f1f1f")
+                        .put("editor.foreground", "#cccccc").put("sideBar.background", "#181818")
+                        .put("activityBar.background", "#181818").put("statusBar.background", "#181818")
+                        .put("titleBar.activeBackground", "#181818")));
+    }
+
+    static String darkStartupBackground(String html) {
+        return html.replace("</head>", "<style>html,body{background-color:#1f1f1f;}"
+                + "#vscode-startup-fallback{background-color:#1f1f1f;color:#cccccc;}</style></head>");
     }
 
     static void applyLocalTerminalPrompt(JSONObject defaults, boolean localRuntime) throws org.json.JSONException {
         if (!localRuntime) return;
         JSONObject environment = defaults.optJSONObject("terminal.integrated.env.linux");
         if (environment == null) environment = new JSONObject();
-        // Display preference only: the shell keeps its ordinary Linux user.
-        environment.put("PROMPT_COMMAND", "PS1='root@vstab:\\w\\$ '");
+        // Bash expands the actual user, hostname and privilege marker at each prompt.
+        environment.put("PROMPT_COMMAND", "PS1='\\u@\\h:\\w\\$ '");
         defaults.put("terminal.integrated.env.linux", environment);
     }
 

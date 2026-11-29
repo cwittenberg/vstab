@@ -127,6 +127,12 @@
         "category": "vstab"
       },
       {
+        "command": "vstab.files.connectAndroidStorage",
+        "title": "Connect Android storage…",
+        "category": "vstab",
+        "enablement": "vstab.files.localWorkspace"
+      },
+      {
         "command": "vstab.files.paste",
         "title": "Paste from Android",
         "category": "vstab",
@@ -158,6 +164,12 @@
       }
     ],
     "menus": {
+      "commandPalette": [
+        {
+          "command": "vstab.files.connectAndroidStorage",
+          "when": "vstab.files.localWorkspace"
+        }
+      ],
       "view/title": [
         {
           "command": "vstab.ssh.addHost",
@@ -251,6 +263,11 @@
         }
       ],
       "explorer/context": [
+        {
+          "command": "vstab.files.connectAndroidStorage",
+          "when": "vstab.files.localWorkspace",
+          "group": "navigation@5"
+        },
         {
           "command": "vstab.files.paste",
           "when": "explorerViewletVisible && !explorerResourceReadonly",

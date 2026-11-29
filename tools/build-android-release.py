@@ -109,8 +109,11 @@ def private_file(path):
     return path
 
 
-def build(require_native_symbols=False):
+def build():
     environment = os.environ.copy()
+    if environment.get('VSTAB_REQUIRE_NATIVE_SYMBOLS', '1') != '1':
+        raise ValueError('Native symbols are mandatory for every release; VSTAB_REQUIRE_NATIVE_SYMBOLS must be 1')
+    environment['VSTAB_REQUIRE_NATIVE_SYMBOLS'] = '1'
     for name in ('ANDROID_HOME', 'JAVA_HOME'):
         if not environment.get(name):
             raise ValueError(f'Set {name} before building')
@@ -130,17 +133,12 @@ def build(require_native_symbols=False):
             'ANDROID_KEY_ALIAS': config['alias'],
             'ANDROID_KEY_PASSWORD': password,
         })
-    version_code = environment.get('VSTAB_VERSION_CODE', '14')
+    version_code = environment.get('VSTAB_VERSION_CODE', '15')
     version_name = environment.get('VSTAB_VERSION_NAME', '0.2.1')
     runtime_abi = environment.get('VSTAB_RUNTIME_ABI', 'arm64-v8a')
     if runtime_abi not in ('arm64-v8a', 'x86_64'):
         raise ValueError('VSTAB_RUNTIME_ABI must be arm64-v8a or x86_64')
     environment['VSTAB_RUNTIME_ABI'] = runtime_abi
-    strict = environment.get('VSTAB_REQUIRE_NATIVE_SYMBOLS', '0')
-    if strict not in ('0', '1'):
-        raise ValueError('VSTAB_REQUIRE_NATIVE_SYMBOLS must be 0 or 1')
-    require_native_symbols = require_native_symbols or strict == '1'
-    environment['VSTAB_REQUIRE_NATIVE_SYMBOLS'] = '1' if require_native_symbols else '0'
     if not re.fullmatch(r'[1-9][0-9]*', version_code) or int(version_code) > 2100000000:
         raise ValueError('VSTAB_VERSION_CODE must be an integer from 1 to 2100000000')
     if not re.fullmatch(r'[0-9A-Za-z][0-9A-Za-z.+_-]*', version_name):
@@ -182,7 +180,7 @@ def build(require_native_symbols=False):
         if not any(b'app.vstab.' + before != after for before, after in renamed):
             raise ValueError('The bundle must contain the genuine R8 mapping for optimized app classes')
         symbol_entries = validate_native_symbols(archive, coverage, host_manifest,
-                                                 require_native_symbols, runtime_abi)
+                                                 require_symbols=True, expected_abi=runtime_abi)
     destination = ROOT / 'dist'
     destination.mkdir(exist_ok=True)
     stem = f'vstab-{version_name}-{version_code}-{runtime_abi}'
@@ -212,8 +210,9 @@ if __name__ == '__main__':
     try:
         parser = argparse.ArgumentParser(description=__doc__)
         parser.add_argument('--require-native-symbols', action='store_true',
-                            help='Fail unless every native payload has genuine matching symbols')
-        build(parser.parse_args().require_native_symbols)
+                            help='Accepted for existing commands; matching native symbols are always required')
+        parser.parse_args()
+        build()
     except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
         print(f'Release build failed: {error}', file=sys.stderr)
         sys.exit(1)

@@ -10,7 +10,7 @@ const METHODS = new Set([
   'ssh.connect', 'ssh.disconnect', 'ssh.reconnect', 'ssh.recordWorkspace',
   'ssh.importKey', 'ssh.respondPrompt', 'workspace.local', 'app.about', 'window.new',
   'documents.getState', 'documents.pickFolder', 'documents.pickFile', 'documents.openApproved', 'documents.sync', 'documents.resolve',
-  'files.paste'
+  'files.paste', 'files.connectAndroidStorage'
 ]);
 const TRANSFER_METHODS = new Set(['files.clipboard', 'files.read', 'files.release',
   'files.downloadBegin', 'files.downloadWrite', 'files.downloadFinish', 'files.abort']);

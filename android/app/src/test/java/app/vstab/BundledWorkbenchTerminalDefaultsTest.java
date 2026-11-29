@@ -16,7 +16,7 @@ public class BundledWorkbenchTerminalDefaultsTest {
         assertSame(environment, defaults.getJSONObject("terminal.integrated.env.linux"));
         assertEquals("/custom/bin:/usr/bin", environment.getString("PATH"));
         assertEquals("/home/developer", environment.getString("HOME"));
-        assertEquals("PS1='root@vstab:\\w\\$ '", environment.getString("PROMPT_COMMAND"));
+        assertEquals("PS1='\\u@\\h:\\w\\$ '", environment.getString("PROMPT_COMMAND"));
         assertFalse(environment.has("USER"));
         assertFalse(environment.has("LOGNAME"));
     }

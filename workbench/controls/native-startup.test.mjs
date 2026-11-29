@@ -21,6 +21,19 @@ function harness(origin = 'http://localhost:35721', options = {}) {
 }
 const request = (id, method = 'ssh.getState', params = {}) => ({v: 1, id, method, params});
 
+test('explicit Android storage connection crosses the scoped first-party native channel', async () => {
+  const h = harness();
+  try {
+    const native = h.attach();
+    const received = once(native, 'message');
+    h.worker.postMessage(request(1, 'files.connectAndroidStorage'));
+    assert.deepEqual(JSON.parse((await received)[0]), request(1, 'files.connectAndroidStorage'));
+    const response = once(h.worker, 'message');
+    native.postMessage(JSON.stringify({v: 1, id: 1, ok: true, result: {granted: true, mountPath: '/mnt/android/shared'}}));
+    assert.equal((await response)[0].result.mountPath, '/mnt/android/shared');
+  } finally { h.close(); }
+});
+
 test('real worker/native ports queue handshake, preserve Unicode config and typed errors/events', async () => {
   const h = harness('http://127.0.0.1:41234');
   try {

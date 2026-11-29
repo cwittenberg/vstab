@@ -1,0 +1,157 @@
+{
+  "schema": 1,
+  "versionCode": 15,
+  "scope": "Source-built QEMU executables and matching native symbols for Android release 15. Host dependency archives, guest, editor core and extensions are unchanged from release 14.",
+  "sourceVersion": "11.1.3",
+  "upstreamSource": {
+    "url": "https://download.qemu.org/qemu-11.1.3.tar.xz",
+    "sha256": "5a8289c7940dc77d3873c81a6c29ba3afe1446fc9d36e77fa1658cdbecb84b22",
+    "bytes": 141819712,
+    "sha256From": "TERMUX_PKG_SHA256 in the pinned official recipe",
+    "archiveDownloadedAndHashVerified": true
+  },
+  "termuxRecipe": {
+    "repository": "https://github.com/termux/termux-packages",
+    "commit": "7251e3f37e348a6b9bb30951d7649b83f84d4c14",
+    "directory": "packages/qemu-system-x86-64-headless",
+    "directoryGitTree": "15aa6e6387e0a9118afb3f9b32f60ba17ee739e9"
+  },
+  "androidPatches": [
+    {
+      "name": "0000-android-config-support.patch",
+      "sha256": "ecc0b236cf2e761df5f526e65adf63c4d786bc7b788e791976b9f683afaa19aa"
+    },
+    {
+      "name": "0001-fix-hardcoded-paths.patch",
+      "sha256": "fd4f206145feb670362ea6c6bbd23b4ceadd82cd7c353b1f2128bd38c7608345"
+    },
+    {
+      "name": "0002-fix-soundcard.h-location.patch",
+      "sha256": "898fe58a342e3aeb0ea54065a523736445325f349a69719e767b5c8214691d8e"
+    },
+    {
+      "name": "0003-fix-time_nsec-defs.patch",
+      "sha256": "32c9d09f3a71ef4661420d8ab7874f2770ce3dd933a8c10ab6c22ff5d2d1b95e"
+    },
+    {
+      "name": "0004-add-missing-telldir-seekdir.patch",
+      "sha256": "91e18697d301740b9e5229fb36622252e6f687931936f32828f7c8c7653d1216"
+    },
+    {
+      "name": "0005-add-missing-sigorset.patch",
+      "sha256": "b9b63acdc4f770eb197348630efc313f8c87dd1baa66ceea202395f7c45847af"
+    },
+    {
+      "name": "0006-fix-sem.h-location.patch",
+      "sha256": "2a776df08beb49bfac83c8609b80a7643d0de467e49f535361bbeff5fb6469d6"
+    },
+    {
+      "name": "0007-fix-syscalls.patch",
+      "sha256": "c63beab0391a0b8b33a99057bc2eb22afed92d72c0c7f30b44f051895b6eb9c5"
+    },
+    {
+      "name": "0008-fix-struct-member-conflicts.patch",
+      "sha256": "3c9b57f83928a737d0ac9ba2c9a7b59cb149d3bf368123a157d22da83a3aec1b"
+    },
+    {
+      "name": "0009-disable-glob.h-include.patch",
+      "sha256": "4fe3204978608397d08cb98c1c141487c0bc3b32e0d820db66bf28d9c2416a8b"
+    },
+    {
+      "name": "0010-add-missing-arch_prctl.patch",
+      "sha256": "fecee0c0daedebc920cbf46d2804c3d111fe4bb3a426c220014fcb6c7ad18e94"
+    },
+    {
+      "name": "0011-mmap_min_addr-fallback.patch",
+      "sha256": "45ba0fe79e98144c88125d8c7e7e89ebd62649941ce7d6b2889ba13cffb01bc6"
+    },
+    {
+      "name": "0012-force-ucs2-little-endian.patch",
+      "sha256": "d4321b62e320163fe4093ba1b7af0ee9e12db53c8a89fc992713a3619fa47cc8"
+    },
+    {
+      "name": "0013-9pfs-dont-chmod-mapfile.patch",
+      "sha256": "f0b3a58a1618f5320da0bb238733e19eac3b58d6cda3338e44999e404bb76cb1"
+    },
+    {
+      "name": "0014-disable-signalfd.patch",
+      "sha256": "bdc02c92976cfe8fc421fe82b3604460537a02ea360ec9e27dd224933446d083"
+    },
+    {
+      "name": "0015-workaround-android-ndk-patch.patch",
+      "sha256": "a11d1e7d75e59227f8716206c86c729053fefb2e49de84bd6e4e4a8da3781f93"
+    },
+    {
+      "name": "0016-Add-workaround-for-tagged-pointers-on-Android-12.patch",
+      "sha256": "f2fc5195d5caa96d672bb56925e961c6b5628b9f4448ec01b274ad0a8832268f"
+    },
+    {
+      "name": "0017-shm_open.patch",
+      "sha256": "d0eb47699047df6d08a6eb461773910ad6abbf192e6c03adbdcc4c41d9a65602"
+    },
+    {
+      "name": "0018-libnfs-fix.patch",
+      "sha256": "48dc03caf54d58d1f1a8ff1d24aee5f0bc0858de0199f0004c0df42b72713816"
+    },
+    {
+      "name": "0019-no-timespec_get.patch",
+      "sha256": "4e0f12c969416ca5ecb95c30e209bb72ff83543a324974c6d5974dbb626a9c83"
+    },
+    {
+      "name": "0020-mlock2-use-syscall.patch",
+      "sha256": "4566a0d401855bf5a099356a884656695c029edbf8831afe861330a52eda41e7"
+    },
+    {
+      "name": "0021-no-statx-on-android.patch",
+      "sha256": "2351e575b13cbdbcccd9faddbc4e66c9ed780b6fa0491fd73cfc17820eef3588"
+    }
+  ],
+  "ndkVersion": "28.2.13676358",
+  "buildConfiguration": {
+    "optimization": "-O2 -g",
+    "debugFlavor": false,
+    "stripDuringBuild": false,
+    "buildId": "sha1",
+    "maxPageSize": 16384,
+    "extensionsModified": false,
+    "runtimeFrom": "llvm-strip --strip-unneeded applied to the same unstripped ELF",
+    "symbolsFrom": "llvm-objcopy --strip-debug applied to that matching unstripped ELF"
+  },
+  "toolchainLinkerAliases": {
+    "recipe": "https://github.com/termux/termux-packages/blob/7251e3f37e348a6b9bb30951d7649b83f84d4c14/packages/ndk-sysroot/build.sh",
+    "sha256": "fa85b6cb2f404d0c45c01a81cb368712daa0c38362829bddd4ba8fc7727bff01",
+    "content": "INPUT(-lc)",
+    "files": [
+      "librt.so",
+      "libpthread.so",
+      "libutil.so"
+    ],
+    "scope": "Build-only standard Android libc forwarding linker scripts; not packaged as runtime code."
+  },
+  "architectures": {
+    "arm64-v8a": {
+      "api": 24,
+      "runtimeSha256": "58191cdf56ede5b9fef0d8f942dc07920386c9c4e65a552b9353f0465843529a",
+      "runtimeBytes": 33827064,
+      "unstrippedSha256": "f0804f454ae64f3cf09444a2b502ebab0e5224b657342da3c63d4abf9866b5d4",
+      "unstrippedBytes": 113185360,
+      "buildId": "fab536cf2cc7dcfcd5a8ce97fff61f503a102d0c",
+      "staticSymbolCount": 77452,
+      "definedFunctionCount": 37255,
+      "configureCommandSha256": "0dfc884af8bca9d2ee15432e584389746ee587b14017805b7a001dc02c7118c4",
+      "verificationSha256": "3276c2be8fd9e00e6e93292a26ebb1f7f9924c9b3e205fc2ab2e25239678c2f2"
+    },
+    "x86_64": {
+      "api": 29,
+      "runtimeSha256": "910ce0abcf4e06bbc199c15fbd6c55ce898497fc64562af474d1ecb413ced42e",
+      "runtimeBytes": 27751496,
+      "unstrippedSha256": "239cf354efeeddfe1688f2df0874eebe779146871c84c1c7f911c1028a6125e8",
+      "unstrippedBytes": 75018504,
+      "buildId": "ef695479c4fa003a7d4a216f6bb4d689a097eb81",
+      "staticSymbolCount": 41068,
+      "definedFunctionCount": 25211,
+      "configureCommandSha256": "dbf27fa8783213db472973e7ecfd1b81dce2a24ee474221e26ef552bd389528f",
+      "verificationSha256": "aceb36cab22226e99996bc84eb6b11d1504ca1939a2e26491bebb21ebf3b5b49"
+    }
+  }
+}

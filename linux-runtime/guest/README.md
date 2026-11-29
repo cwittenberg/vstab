@@ -1,6 +1,6 @@
 # Shared Linux guest
 
-This directory builds the real Linux kernel and glibc filesystem used by the local development environment. The same guest runs under bundled QEMU or QEMU hosted by Termux. Editor extensions execute as the ordinary `developer` user (UID/GID 1000) on guest ext4.
+This directory builds the real Linux kernel and glibc filesystem used by the local development environment. The same guest runs under bundled QEMU or QEMU hosted by Termux. Editor extensions execute as the ordinary `dev` user (UID/GID 1000) on guest ext4. Older installations rename the login and group at boot while retaining their existing home directory and all saved paths.
 
 Build the kernel and guest for each architecture:
 
@@ -41,7 +41,7 @@ The host must retain installed build metadata and its matching kernel alongside 
 
 For graceful stop, the host writes a regular file `stop-request` in the read-only bootstrap share whose entire contents exactly equal the current environment ID, without a newline. The guest checks once per second, terminates its services, syncs and powers off. Requests for another environment, symlinks and absent files do not stop the machine. Remove the request before restarting that environment.
 
-Inbound controller authentication uses `/run/vstab/machine-authorized-keys`, separately from the user's outbound SSH data. When Android grants `/mnt/android/app/ssh`, the guest's entire `~/.ssh` points there; an earlier guest directory is preserved during migration. Android files are mounted with the ordinary FUSE client at `/mnt/android`. Guest root privileges do not grant additional Android filesystem permissions. `developer` has passwordless sudo inside this managed development VM.
+Inbound controller authentication uses `/run/vstab/machine-authorized-keys`, separately from the user's outbound SSH data. When Android grants `/mnt/android/app/ssh`, the guest's entire `~/.ssh` points there; an earlier guest directory is preserved during migration. Android files are mounted with the ordinary FUSE client at `/mnt/android`. Guest root privileges do not grant additional Android filesystem permissions. `dev` has passwordless sudo inside this managed development VM.
 
 The standard `BROWSER`/`xdg-open` integration uses the private HTTP control endpoint and waits for the host to acknowledge browser opening and callback forwarding. It includes generic process/socket ownership checks.
 

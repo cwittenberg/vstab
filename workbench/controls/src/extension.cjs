@@ -15,8 +15,8 @@ function activate(context) {
     if (event.kind === 'error') void vscode.window.showErrorMessage(event.message);
     else void vscode.window.showInformationMessage(event.message);
   }));
-  require('../extension/documents-ui.js').registerDocumentCommands(vscode, context, native, closeDirtyEditors);
   const remoteWindow = /^127\.0\.0\.[1-4](?::|$)/.test(context.extensionUri.authority);
+  require('../extension/documents-ui.js').registerDocumentCommands(vscode, context, native, closeDirtyEditors, {localWindow: !remoteWindow});
   void vscode.commands.executeCommand('setContext', 'vstab.ssh.remoteWindow', remoteWindow);
   const changed = new vscode.EventEmitter();
   const fileChanged = new vscode.EventEmitter();

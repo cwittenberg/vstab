@@ -71,7 +71,7 @@ def main():
         if logical_bytes <= seed_bytes: raise RuntimeError('Growth proof requires an advertised disk larger than the seed')
         sentinel = proof / 'preservation.bin'; sentinel.write_bytes(bytes(i % 251 for i in range(163857)))
         preservation_hash = hashlib.sha256(sentinel.read_bytes()).hexdigest()
-        guest_sentinel = '/home/developer/.vstab-grow-preservation-proof'
+        guest_sentinel = '/var/tmp/.vstab-grow-preservation-proof'
         subprocess.run(['debugfs', '-w', '-R', 'write ' + json.dumps(str(sentinel)) + ' ' + guest_sentinel, str(disk)], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         for field in ['uid', 'gid']:
             subprocess.run(['debugfs', '-w', '-R', f'set_inode_field {guest_sentinel} {field} 1000', str(disk)], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -124,12 +124,14 @@ def main():
             if 'guestBuildId' in published: result['checks']['installedBuildMetadataMatchesPublishedImage'] = True
         known_hosts = proof / 'known_hosts'
         known_hosts.write_text(f'[127.0.0.1]:{ssh_port} {marker["sshHostKey"]["type"]} {marker["sshHostKey"]["key"]}\n')
+        username = marker.get('username', 'developer')
+        if username not in ['dev', 'developer']: raise RuntimeError('Unexpected guest login')
         ssh = ['ssh', '-i', str(key), '-p', str(ssh_port), '-o', 'StrictHostKeyChecking=yes', '-o', 'BatchMode=yes',
-               '-o', 'ConnectTimeout=10', '-o', 'UserKnownHostsFile=' + str(known_hosts), 'developer@127.0.0.1']
+               '-o', 'ConnectTimeout=10', '-o', 'UserKnownHostsFile=' + str(known_hosts), username + '@127.0.0.1']
         def execute(command):
             return subprocess.check_output(ssh + [command], timeout=45, stderr=subprocess.STDOUT, text=True).strip()
         result['identity'] = execute('id; uname -srm; git --version; ssh -V 2>&1')
-        if 'uid=1000(developer)' not in result['identity'] or 'Linux' not in result['identity']:
+        if ('uid=1000(' + username + ')') not in result['identity'] or 'Linux' not in result['identity']:
             raise RuntimeError('SSH did not reach the real ordinary-user Linux guest')
         result['checks']['pinnedHostKeyAndPublicKeySsh'] = True
         if args.prove_disk_growth:
@@ -137,10 +139,10 @@ def main():
             if not disk_report.get('grown') or disk_report.get('capacityBytes') != logical_bytes or disk_report.get('filesystemBytes') != logical_bytes:
                 raise RuntimeError('Guest did not online-grow ext4 to its advertised sparse disk capacity')
             result['checks']['onlineRootExt4Growth'] = True
-            preserved = execute('sha256sum /home/developer/.vstab-grow-preservation-proof').split()[0]
+            preserved = execute('sha256sum /var/tmp/.vstab-grow-preservation-proof').split()[0]
             result['checks']['existingUserFileSurvivesGrowth'] = preserved == preservation_hash
             if not result['checks']['existingUserFileSurvivesGrowth']: raise RuntimeError('Existing user file changed during filesystem growth')
-            execute('rm /home/developer/.vstab-grow-preservation-proof')
+            execute('rm /var/tmp/.vstab-grow-preservation-proof')
         if args.files_config:
             result['checks']['androidBrokerFuseMount'] = execute('mountpoint -q /mnt/android && printf VSTAB_FUSE_OK') == 'VSTAB_FUSE_OK'
         if args.files_proof_root:

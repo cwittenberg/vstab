@@ -10,10 +10,11 @@ const plain = value => JSON.parse(JSON.stringify(value));
 const tick = () => new Promise(resolve => setImmediate(resolve));
 
 function harness(initial = {}, {folder = '/tablet/project', beforeNavigate = async () => true,
-    scheme = 'vscode-remote', authority = 'remote', hasWorkspace = true} = {}) {
+    scheme = 'vscode-remote', authority = 'remote', hasWorkspace = true, localWindow = true} = {}) {
   let state = {local: true, folderPath: folder, name: 'Project', message: 'Synchronized', conflicts: [], ...initial};
   const commands = new Map(), requests = [], executed = [], shown = [], warnings = [], information = [], errors = [];
-  let pickResult, commandFailure, quickPick, decision, poll, cancelledTimer = false;
+  let pickResult, storageResult, informationAction, commandFailure, quickPick, decision, poll, cancelledTimer = false;
+  const clipboard = [], terminals = [], contextValues = new Map();
   const status = {visible: false, show() { this.visible = true; }, hide() { this.visible = false; }, dispose() {}};
   const context = {subscriptions: []};
   const native = {async request(method, params = {}) {
@@ -21,20 +22,29 @@ function harness(initial = {}, {folder = '/tablet/project', beforeNavigate = asy
     if (commandFailure && method !== 'documents.getState') throw commandFailure;
     if (method === 'documents.getState') return state;
     if (method === 'documents.pickFile' || method === 'documents.pickFolder') return pickResult || state;
+    if (method === 'files.connectAndroidStorage') return storageResult;
     return {accepted: true};
   }};
   const vscode = {
     Uri: {from(value) { return {...value}; }}, StatusBarAlignment: {Left: 1},
     workspace: {workspaceFolders: hasWorkspace ? [{uri: {scheme, authority, path: folder}}] : undefined},
+    env: {clipboard: {async writeText(value) { clipboard.push(value); }}},
     commands: {
       registerCommand(id, callback) { commands.set(id, callback); return {dispose() { commands.delete(id); }}; },
-      async executeCommand(id, ...args) { executed.push({id, args: plain(args)}); }
+      async executeCommand(id, ...args) {
+        if (id === 'setContext') contextValues.set(args[0], args[1]);
+        else executed.push({id, args: plain(args)});
+      }
     },
     window: {
       createStatusBarItem() { return status; },
       async showTextDocument(uri) { shown.push(plain(uri)); },
       async showWarningMessage(message, ...actions) { warnings.push({message, actions}); return decision; },
-      async showInformationMessage(message) { information.push(message); },
+      async showInformationMessage(message) { information.push(message); return informationAction; },
+      createTerminal(options) {
+        const terminal = {options, shown: false, sent: [], show() { this.shown = true; }, sendText(...args) { this.sent.push(args); }};
+        terminals.push(terminal); return terminal;
+      },
       async showErrorMessage(message) { errors.push(message); },
       async showQuickPick(choices) { return quickPick === undefined ? choices[0] : quickPick; }
     }
@@ -45,11 +55,13 @@ function harness(initial = {}, {folder = '/tablet/project', beforeNavigate = asy
     setInterval(callback) { poll = callback; return 1; },
     clearInterval() { cancelledTimer = true; }
   }, {filename: 'documents-ui.js'});
-  module.exports.registerDocumentCommands(vscode, context, native, beforeNavigate);
+  module.exports.registerDocumentCommands(vscode, context, native, beforeNavigate, {localWindow});
   return {
-    commands, requests, executed, shown, warnings, information, errors, status, vscode,
+    commands, requests, executed, shown, warnings, information, errors, status, vscode, clipboard, terminals, contextValues,
     setState(next) { state = {...state, ...next}; },
     setPick(next) { pickResult = next; },
+    setStorage(next) { storageResult = next; },
+    setInformationAction(next) { informationAction = next; },
     setFailure(next) { commandFailure = next; },
     setDecision(next) { decision = next; },
     setQuickPick(next) { quickPick = next; },
@@ -214,4 +226,61 @@ test('shared conflict review cannot diff tablet paths against a remote SSH backe
   await h.commands.get('vstab.documents.review')();
   assert.equal(h.executed.filter(call => call.id === 'vscode.diff').length, 0,
     'A remote workspace must switch to the approved Android folder or explain the restriction before comparing tablet paths.');
+});
+
+test('Android storage shows the real mount and only copies or opens a terminal on an explicit action', async t => {
+  const h = harness(); t.after(() => h.dispose()); await tick();
+  h.setStorage({granted: true, mounted: true, mountPath: '/mnt/android/shared'});
+  await h.commands.get('vstab.files.connectAndroidStorage')();
+  assert.equal(h.contextValues.get('vstab.files.localWorkspace'), true);
+  assert.match(h.information.at(-1), /\/mnt\/android\/shared\/Download/);
+  assert.deepEqual(h.terminals, []); assert.deepEqual(h.clipboard, []);
+  h.setInformationAction('Copy path');
+  await h.commands.get('vstab.files.connectAndroidStorage')();
+  assert.deepEqual(h.clipboard, ['/mnt/android/shared']); assert.deepEqual(h.terminals, []);
+  h.setInformationAction('Open in terminal');
+  await h.commands.get('vstab.files.connectAndroidStorage')();
+  assert.equal(h.terminals.length, 1); assert.equal(h.terminals[0].shown, true);
+  assert.deepEqual(h.terminals[0].sent, [["cd -- '/mnt/android/shared'", true]]);
+});
+
+test('Android storage cancellation and denied or incomplete grants never advertise an available mount', async t => {
+  const h = harness(); t.after(() => h.dispose()); await tick();
+  h.setFailure(Object.assign(new Error('Cancelled'), {code: 'Cancelled'}));
+  await h.commands.get('vstab.files.connectAndroidStorage')();
+  assert.deepEqual(h.errors, []);
+  h.setFailure(null);
+  for (const result of [{granted: false, mountPath: '/mnt/android/shared'}, {granted: true},
+      {granted: true, mounted: false, mountPath: '/mnt/android/shared'},
+      {granted: true, mountPath: "/mnt/android/shared'; unwanted-command"}]) {
+    h.setStorage(result); h.setInformationAction('Open in terminal');
+    await h.commands.get('vstab.files.connectAndroidStorage')();
+  }
+  assert.ok(!h.information.some(message => message.includes('is available at')));
+  assert.deepEqual(h.terminals, []); assert.deepEqual(h.clipboard, []);
+});
+
+test('Android storage stays hidden and cannot invoke permissions from SSH or an unknown window', async t => {
+  for (const [initial, options] of [[{local: false}, {}], [{local: true}, {localWindow: false}]]) {
+    const h = harness(initial, options); t.after(() => h.dispose()); await tick();
+    await h.commands.get('vstab.files.connectAndroidStorage')();
+    assert.equal(h.contextValues.get('vstab.files.localWorkspace'), false);
+    assert.ok(!h.requests.some(call => call.method === 'files.connectAndroidStorage'));
+    assert.deepEqual(h.terminals, []);
+  }
+  const h = harness(); t.after(() => h.dispose()); await tick();
+  h.setStorage({granted: true, mountPath: '/mnt/android/shared'});
+  h.vscode.window.showInformationMessage = async () => { h.setState({local: false}); return 'Open in terminal'; };
+  await h.commands.get('vstab.files.connectAndroidStorage')();
+  assert.deepEqual(h.terminals, [], 'Changing to SSH while the message is open cannot run a tablet path remotely.');
+});
+
+test('Android storage is discoverable only through supported local Command Palette and Explorer menu contributions', () => {
+  const manifest = JSON.parse(fs.readFileSync(path.join(__dirname, 'extension/package.json'), 'utf8'));
+  const id = 'vstab.files.connectAndroidStorage';
+  assert.equal(manifest.contributes.commands.find(item => item.command === id).enablement, 'vstab.files.localWorkspace');
+  for (const menu of ['commandPalette', 'explorer/context']) {
+    assert.equal(manifest.contributes.menus[menu].find(item => item.command === id).when, 'vstab.files.localWorkspace');
+  }
+  assert.equal(manifest.contributes.menus['menubar/file'], undefined);
 });

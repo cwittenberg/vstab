@@ -73,7 +73,7 @@ tools/build-android.sh assembleDebug
 
 Set `ANDROID_HOME` and `JAVA_HOME` before building; use `arm64-v8a` for an ARM64 APK. `VSTAB_LINUX_ASSETS` overrides both host and guest asset roots, so its directory must contain both manifests. The default frontend cache is `.local/workbench-local-process-assets`: it contains the source-built local frontend and the published SSH frontend. Shared assets are bound to each frontend's manifest; Android verifies backend bytes before use. The debug APK is written to `android/app/build/outputs/apk/debug/app-debug.apk`.
 
-For signed bundles and APKs, follow [the Android release instructions](../android/README.md). Pinned, pre-stripped QEMU builds report unavailable native symbol coverage; no symbol archive is fabricated. Use `--require-native-symbols` with the release builder to require full coverage.
+For signed bundles and APKs, follow [the Android release instructions](../android/README.md). Every release requires genuine native symbols matching the packaged QEMU executable. Provide its unstripped build through `VSTAB_LINUX_SYMBOLS`; missing or mismatched symbols fail the release build. Native symbols and the R8 mapping are embedded in the Play bundle and exported separately by the release script.
 
 Host-only checks:
 
