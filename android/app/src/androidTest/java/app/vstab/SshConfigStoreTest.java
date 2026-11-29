@@ -117,6 +117,23 @@ public final class SshConfigStoreTest {
         try { store.addFromCommand("ssh bob@other.test", "work"); fail("Duplicate alias accepted"); } catch (IOException expected) { }
     }
 
+    @Test public void wizardImportsPrivateIdentityAndKeepsPortableConfigForLinux() throws Exception {
+        String identity = "~/.ssh/keys/1234-5678.key";
+        SshConfigStore.Host keyHost = store.addFromCommand("ssh -p 22227 -l \"developer\" -i \"" + identity
+                + "\" -o IdentitiesOnly=yes \"10.0.2.2\"");
+        assertEquals("developer", keyHost.user); assertEquals(22227, keyHost.port);
+        assertTrue(keyHost.identitiesOnly); assertTrue(keyHost.connectable);
+        assertEquals(new File(home, ".ssh/keys/1234-5678.key").getCanonicalPath(), keyHost.identityFile);
+        // Keep ~ in persisted OpenSSH config so the guest resolves its own home,
+        // while native Android resolves to the same broker-exported key bytes.
+        assertTrue(store.readConfig().content.contains("IdentityFile \"" + identity + "\""));
+        SshConfigStore.Host passwordHost = store.addFromCommand(
+                "ssh -p 22 -l \"alice\" -o PreferredAuthentications=password \"2001:db8::10\"");
+        assertEquals("2001:db8::10", passwordHost.hostname);
+        assertEquals("password", passwordHost.preferredAuthentications);
+        assertTrue(passwordHost.identityPaths.isEmpty()); assertTrue(passwordHost.connectable);
+    }
+
     @Test public void connectionFlagsAfterHostAllowQuotedKeysButNeverRemoteExecution() throws Exception {
         SshConfigStore.Host host = store.addFromCommand("ssh alice@example.test -p 2222 -i '~/.ssh/key with # spaces' -o IdentitiesOnly=yes", "post-host");
         assertEquals(2222, host.port); assertEquals("alice", host.user); assertTrue(host.identitiesOnly);

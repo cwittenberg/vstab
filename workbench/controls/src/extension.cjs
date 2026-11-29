@@ -1,6 +1,7 @@
 'use strict';
 const vscode = require('vscode');
 const {NativeClient} = require('./native-client.js');
+const {collectSshHost} = require('./ssh-host-wizard.cjs');
 const CONFIG = vscode.Uri.parse('vstab-ssh-config:/config');
 const busy = new Set(['connecting', 'verifying-host', 'authenticating', 'preparing', 'reconnecting', 'disconnecting']);
 
@@ -30,7 +31,7 @@ function activate(context) {
   const activeFor = profile => state.connection.phase === 'connected' && state.connection.profileId === profile.id;
   const detail = profile => `${profile.user || 'user'}@${profile.hostname}:${profile.port || 22}`;
   const showError = error => vscode.window.showErrorMessage(error.message || String(error));
-  const run = action => async (...args) => { try { return await action(...args); } catch (error) { await showError(error); } };
+  const run = action => async (...args) => { try { return await action(...args); } catch (error) { if (error.code !== 'Cancelled') await showError(error); } };
   function setDiagnostics(snapshot) {
     diagnostics.set(CONFIG, (snapshot?.diagnostics || []).map(issue => new vscode.Diagnostic(
       new vscode.Range(Math.max(0, issue.line || 0), 0, Math.max(0, issue.line || 0), 200), issue.message,
@@ -125,9 +126,12 @@ function activate(context) {
     if (item?.action === 'add') await addHost(); if (item?.action === 'config') await openConfig(); return item?.profile;
   }
   async function closeDirtyEditors() {
-    if (!vscode.workspace.textDocuments.some(document => document.isDirty)) return true;
+    const dirty = () => vscode.workspace.textDocuments.some(document => document.isDirty)
+      || (vscode.workspace.notebookDocuments || []).some(document => document.isDirty)
+      || (vscode.window.tabGroups?.all || []).some(group => group.tabs.some(tab => tab.isDirty));
+    if (!dirty()) return true;
     await vscode.commands.executeCommand('workbench.action.closeAllEditors');
-    return !vscode.workspace.textDocuments.some(document => document.isDirty);
+    return !dirty();
   }
   async function saveDirtyConfig() {
     const document = vscode.workspace.textDocuments.find(item => item.uri.toString() === CONFIG.toString());
@@ -141,10 +145,19 @@ function activate(context) {
   }
   async function addHost() {
     if (!await saveDirtyConfig()) return;
+    const params = await collectSshHost(vscode, native);
+    if (!params) return;
+    await saveAddedHost(params);
+  }
+  async function addHostFromCommand() {
+    if (!await saveDirtyConfig()) return;
     const command = await vscode.window.showInputBox({title: 'Remote-SSH: Add New SSH Host', prompt: 'Enter an SSH connection command', placeHolder: 'ssh -p 22 developer@hostname', ignoreFocusOut: true,
       validateInput: value => value.trim() ? undefined : 'Enter a hostname or SSH command.'});
     if (!command) return;
-    const result = await native.request('ssh.addHost', {command}); update(result.state); await refresh();
+    await saveAddedHost({command});
+  }
+  async function saveAddedHost(params) {
+    const result = await native.request('ssh.addHost', params); update(result.state); await refresh();
     const choice = await vscode.window.showInformationMessage('SSH host added to ~/.ssh/config.', 'Connect', 'Open Config');
     if (choice === 'Connect') await connect(result.profileId); if (choice === 'Open Config') await openConfig(result.profileId);
   }
@@ -182,10 +195,14 @@ function activate(context) {
     'workbench.action.zoomIn': () => native.request('window.zoom', {action: 'in'}),
     'workbench.action.zoomOut': () => native.request('window.zoom', {action: 'out'}),
     'workbench.action.zoomReset': () => native.request('window.zoom', {action: 'reset'}),
-    'vstab.ssh.connect': connect, 'vstab.ssh.addHost': addHost, 'vstab.ssh.openConfig': openConfig, 'vstab.ssh.editHost': openConfig,
+    'vstab.ssh.connect': connect, 'vstab.ssh.addHost': addHost, 'vstab.ssh.addHostFromCommand': addHostFromCommand,
+    'vstab.ssh.openConfig': openConfig, 'vstab.ssh.editHost': openConfig,
     'vstab.ssh.refresh': refresh, 'vstab.ssh.showHosts': () => vscode.commands.executeCommand('workbench.view.extension.vstab-remote-explorer'),
     'vstab.ssh.browse': openStandardFolder,
-    'vstab.ssh.importKey': async value => { const profile = await chooseHost(value); if (profile && await saveDirtyConfig()) await native.request('ssh.importKey', {profileId: profile.id}); },
+    'vstab.ssh.importKey': async value => {
+      const profile = await chooseHost(value);
+      if (profile && await saveDirtyConfig()) { await native.request('ssh.importKey', {profileId: profile.id}); await refresh(); }
+    },
     'vstab.ssh.removeHost': async value => { const profile = await chooseHost(value); if (!profile || !await saveDirtyConfig()) return;
       if (await vscode.window.showWarningMessage(`Remove SSH host “${profile.alias}” from ~/.ssh/config?`, {modal: true}, 'Remove') === 'Remove') { update(await native.request('ssh.removeHost', {profileId: profile.id})); await refresh(); } },
     'vstab.ssh.reconnect': async value => {

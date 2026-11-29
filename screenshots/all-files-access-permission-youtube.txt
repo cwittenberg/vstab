@@ -1,0 +1,14 @@
+Title
+VStab — All files access permission demonstration
+
+Description
+Demonstration of VStab's Android shared-storage workflow for Google Play permission review.
+
+The video shows the user choosing Connect Android storage, granting the Android “Allow access to manage all files” permission, and using VStab to edit a project in the device's Downloads folder. Android Files is used to confirm that the project is stored on the device.
+
+Shared-storage access is optional and enabled by the user. The demonstration uses a dedicated example project; the permission is used for project file management and development tools.
+
+Recorded with VStab 0.2.3 (version code 22), a debug build on an Android tablet emulator. Explanatory captions appear below the actual captured interface. Edited from two actual screen recordings, with loading and typing pauses shortened and automation retries omitted. No voiceover.
+
+Upload setting
+Unlisted, so Google Play reviewers can open the link without making the video publicly searchable.

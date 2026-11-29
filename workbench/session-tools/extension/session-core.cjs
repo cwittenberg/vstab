@@ -51,7 +51,7 @@ class SessionManager extends EventEmitter {
     name = validName(name);
     const size = dimensions(cols, rows);
     const child = this.pty.spawn(this.shell, ['-l'], {name: 'xterm-256color', cwd: this.cwd,
-      env: {...this.env, TERM: 'xterm-256color', VSTAB_SESSION_ID: id}, ...size});
+      env: {...this.env, TERM: 'xterm-256color', COLORTERM: 'truecolor', VSTAB_SESSION_ID: id}, ...size});
     const session = {id, name, pty: child, ...size, createdAt: Date.now(), replay: '', sequence: 0,
       inputs: new Set(), exited: false, exitCode: null};
     this.sessions.set(id, session);

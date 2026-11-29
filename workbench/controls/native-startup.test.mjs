@@ -37,6 +37,20 @@ test('zoom menu commands cross the real first-party worker and native ports', as
   } finally { h.close(); }
 });
 
+test('Close Window crosses the scoped first-party native ports', async () => {
+  const h = harness();
+  try {
+    const native = h.attach();
+    const message = request(1, 'window.close');
+    const received = once(native, 'message');
+    h.worker.postMessage(message);
+    assert.deepEqual(JSON.parse((await received)[0]), message);
+    const response = once(h.worker, 'message');
+    native.postMessage(JSON.stringify({v: 1, id: 1, ok: true, result: {closed: true}}));
+    assert.equal((await response)[0].result.closed, true);
+  } finally { h.close(); }
+});
+
 test('explicit Android storage connection crosses the scoped first-party native channel', async () => {
   const h = harness();
   try {

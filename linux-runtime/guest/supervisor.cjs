@@ -45,6 +45,37 @@ function prepareLocalAccount(options = {}) {
   save('/etc/sudoers.d/vstab-developer', 'dev ALL=(ALL:ALL) NOPASSWD: ALL\n', 0o440);
   return {username: 'dev', home: user[5]};
 }
+function prepareAndroidStorageAliases(root = '/') {
+  const target = path.join(root, 'mnt/android/shared');
+  const directory = relative => {
+    let current = root;
+    for (const part of relative.split('/')) {
+      current = path.join(current, part);
+      try {
+        // Do not follow or replace a user-created path, including a symlink
+        // in a parent directory. Aliases never grant additional Android access.
+        if (!fs.lstatSync(current).isDirectory()) return false;
+      } catch (error) {
+        if (error.code !== 'ENOENT') throw error;
+        fs.mkdirSync(current, {mode: 0o755});
+      }
+    }
+    return true;
+  };
+  const aliases = ['sdcard', 'storage/emulated/0', 'storage/self/primary'];
+  for (const alias of aliases) {
+    const parent = path.posix.dirname(alias);
+    if (parent !== '.' && !directory(parent)) continue;
+    const filename = path.join(root, alias);
+    try { fs.lstatSync(filename); }
+    catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+      // Keep this link when access is revoked. The broker removes its root,
+      // so a terminal gets an unavailable path instead of stale Android data.
+      fs.symlinkSync(target, filename);
+    }
+  }
+}
 function decode(value, required = false) {
   if (!value) { if (required) throw Error('bootstrap_value_missing'); return ''; }
   if (!/^[A-Za-z0-9+/]*={0,2}$/.test(value) || value.length > 2 * 1024 * 1024) throw Error('bootstrap_value_invalid');
@@ -198,6 +229,7 @@ async function main() {
       await new Promise(resolve => setTimeout(resolve, 100));
     }
     if (!mounted) throw Error('filesystem_mount_not_ready');
+    prepareAndroidStorageAliases();
     const sharedSsh = '/mnt/android/app/ssh';
     if (fs.existsSync(sharedSsh)) {
       let current;
@@ -262,7 +294,7 @@ async function stop() {
   run('/bin/sync', []);
   spawnSync('/bin/busybox', ['poweroff', '-f']);
 }
-module.exports = {watchStopRequest, createEditorHealthCheck, prepareLocalAccount};
+module.exports = {watchStopRequest, createEditorHealthCheck, prepareLocalAccount, prepareAndroidStorageAliases};
 if (require.main === module) {
   for (const signal of ['SIGTERM', 'SIGINT', 'SIGPWR']) process.on(signal, () => { void stop(); });
   main().catch(error => {

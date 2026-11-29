@@ -13,7 +13,8 @@ function harness(initial = {}, {folder = '/tablet/project', beforeNavigate = asy
     scheme = 'vscode-remote', authority = 'remote', hasWorkspace = true, localWindow = true} = {}) {
   let state = {local: true, folderPath: folder, name: 'Project', message: 'Synchronized', conflicts: [], ...initial};
   const commands = new Map(), requests = [], executed = [], shown = [], warnings = [], information = [], errors = [];
-  let pickResult, storageResult, informationAction, commandFailure, quickPick, decision, poll, cancelledTimer = false;
+  let pickResult, storageResult, folderSelection, informationAction, commandFailure, quickPick, decision, poll, cancelledTimer = false;
+  const openDialogs = [], workspaceUpdates = [];
   const clipboard = [], terminals = [], progress = [], contextValues = new Map();
   const status = {visible: false, show() { this.visible = true; }, hide() { this.visible = false; }, dispose() {}};
   const context = {subscriptions: []};
@@ -26,8 +27,10 @@ function harness(initial = {}, {folder = '/tablet/project', beforeNavigate = asy
     return {accepted: true};
   }};
   const vscode = {
-    Uri: {from(value) { return {...value}; }}, StatusBarAlignment: {Left: 1}, ProgressLocation: {Notification: 15},
-    workspace: {workspaceFolders: hasWorkspace ? [{uri: {scheme, authority, path: folder}}] : undefined},
+    Uri: {from(value) { return {...value, toString() { return this.scheme + '://' + this.authority + this.path; }}; }}, StatusBarAlignment: {Left: 1}, ProgressLocation: {Notification: 15},
+    workspace: {workspaceFolders: hasWorkspace ? [{uri: {scheme, authority, path: folder,
+      toString() { return this.scheme + '://' + this.authority + this.path; }}}] : undefined,
+      updateWorkspaceFolders(...args) { workspaceUpdates.push(args); return true; }},
     env: {clipboard: {async writeText(value) { clipboard.push(value); }}},
     commands: {
       registerCommand(id, callback) { commands.set(id, callback); return {dispose() { commands.delete(id); }}; },
@@ -47,6 +50,7 @@ function harness(initial = {}, {folder = '/tablet/project', beforeNavigate = asy
         terminals.push(terminal); return terminal;
       },
       async showErrorMessage(message) { errors.push(message); },
+      async showOpenDialog(options) { openDialogs.push(plain(options)); return folderSelection; },
       async showQuickPick(choices) { return quickPick === undefined ? choices[0] : quickPick; }
     }
   };
@@ -59,6 +63,8 @@ function harness(initial = {}, {folder = '/tablet/project', beforeNavigate = asy
   module.exports.registerDocumentCommands(vscode, context, native, beforeNavigate, {localWindow});
   return {
     commands, requests, executed, shown, warnings, information, errors, status, vscode, clipboard, terminals, progress, contextValues,
+    openDialogs, workspaceUpdates,
+    setFolderSelection(path) { folderSelection = path ? [vscode.Uri.from({scheme, authority, path})] : undefined; },
     setState(next) { state = {...state, ...next}; },
     setPick(next) { pickResult = next; },
     setStorage(next) { storageResult = next; },
@@ -83,6 +89,28 @@ test('registers commands and shows only a matching local shared project, not ano
   h.setState({folderPath: '/tablet/project', local: false, openedFile: '/tablet/project/code.py'}); await h.poll();
   assert.equal(h.status.visible, false);
   assert.equal(h.shown.length, 0);
+});
+
+test('Close Window waits for normal editor save confirmation and respects cancellation', async t => {
+  let allowed = false;
+  let checks = 0;
+  const h = harness({}, {beforeNavigate: async () => { checks++; return allowed; }});
+  t.after(() => h.dispose()); await tick();
+  await h.commands.get('vstab.window.close')();
+  assert.equal(checks, 1);
+  assert.equal(h.requests.some(request => request.method === 'window.close'), false);
+  allowed = true;
+  await h.commands.get('vstab.window.close')();
+  assert.equal(checks, 2);
+  assert.equal(h.requests.filter(request => request.method === 'window.close').length, 1);
+});
+
+test('failed editor save confirmation cannot close the Android window', async t => {
+  const h = harness({}, {beforeNavigate: async () => { throw new Error('Save failed.'); }});
+  t.after(() => h.dispose()); await tick();
+  await h.commands.get('vstab.window.close')();
+  assert.equal(h.requests.some(request => request.method === 'window.close'), false);
+  assert.deepEqual(h.errors, ['Save failed.']);
 });
 
 test('opens imported files using normal editor URIs once, without repeatedly stealing editor focus', async t => {
@@ -294,4 +322,50 @@ test('Android storage is discoverable only through supported local Command Palet
     assert.equal(manifest.contributes.menus[menu].find(item => item.command === id).when, 'vstab.files.localWorkspace');
   }
   assert.equal(manifest.contributes.menus['menubar/file'], undefined);
+});
+
+test('Add from Android filesystem connects the real mount and opens the selected folder through ordinary navigation', async t => {
+  const h = harness({}, {authority: 'localhost:1234'}); t.after(() => h.dispose()); await tick();
+  h.setStorage({granted: true, mounted: true, mountPath: '/mnt/android/shared'});
+  h.setFolderSelection('/mnt/android/shared/Documents/Project');
+  await h.commands.get('vstab.files.addAndroidFolder')();
+  assert.deepEqual(h.openDialogs[0], {title: 'Add from Android filesystem', openLabel: 'Open folder',
+    canSelectFiles: false, canSelectFolders: true, canSelectMany: false,
+    defaultUri: {scheme: 'vscode-remote', authority: 'localhost:1234', path: '/mnt/android/shared/'}});
+  assert.equal(h.workspaceUpdates.length, 0);
+  assert.deepEqual(h.executed.find(item => item.id === 'vscode.openFolder'), {id: 'vscode.openFolder',
+    args: [{scheme: 'vscode-remote', authority: 'localhost:1234', path: '/mnt/android/shared/Documents/Project'}, {forceNewWindow: false}]});
+});
+
+test('Android folder cancellation, duplicate folder, denied mount and SSH never change workspace folders', async t => {
+  const h = harness({}, {folder: '/mnt/android/shared/Download'}); t.after(() => h.dispose()); await tick();
+  h.setStorage({granted: true, mounted: true, mountPath: '/mnt/android/shared'});
+  await h.commands.get('vstab.files.addAndroidFolder')();
+  assert.equal(h.workspaceUpdates.length, 0);
+  h.setFolderSelection('/mnt/android/shared/Download');
+  await h.commands.get('vstab.files.addAndroidFolder')();
+  assert.equal(h.workspaceUpdates.length, 0);
+  h.setStorage({granted: false});
+  await h.commands.get('vstab.files.addAndroidFolder')();
+  assert.equal(h.openDialogs.length, 2);
+  const remote = harness({local: false}, {localWindow: false}); t.after(() => remote.dispose()); await tick();
+  await remote.commands.get('vstab.files.addAndroidFolder')();
+  assert.equal(remote.requests.some(item => item.method === 'files.connectAndroidStorage'), false);
+  assert.equal(remote.openDialogs.length, 0);
+});
+
+test('Android folder action appears in both Explorer folder context and sidebar overflow menus', () => {
+  const manifest = JSON.parse(fs.readFileSync(path.join(__dirname, 'extension/package.json')));
+  for (const location of ['explorer/context', 'view/title']) {
+    assert.ok(manifest.contributes.menus[location].some(item => item.command === 'vstab.files.addAndroidFolder'
+      && item.when.includes('vstab.files.localWorkspace')));
+  }
+});
+
+test('opening an Android folder respects unsaved-editor cancellation', async t => {
+  const h = harness({}, {beforeNavigate: async () => false}); t.after(() => h.dispose()); await tick();
+  h.setStorage({granted: true, mounted: true, mountPath: '/mnt/android/shared'});
+  h.setFolderSelection('/mnt/android/shared/Documents');
+  await h.commands.get('vstab.files.addAndroidFolder')();
+  assert.equal(h.executed.some(item => item.id === 'vscode.openFolder'), false);
 });

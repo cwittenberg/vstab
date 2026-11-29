@@ -221,8 +221,10 @@ final class BundledWorkbench {
         if (!localRuntime) return;
         JSONObject environment = defaults.optJSONObject("terminal.integrated.env.linux");
         if (environment == null) environment = new JSONObject();
-        // Bash expands the actual user, hostname and privilege marker at each prompt.
-        environment.put("PROMPT_COMMAND", "PS1='\\u@\\h:\\w\\$ '");
+        // Bash expands the actual identity and path at each prompt. Mark ANSI
+        // sequences as non-printing so Readline wraps and edits long commands correctly.
+        environment.put("PROMPT_COMMAND", "PS1='\\[\\e[1;32m\\]\\u@\\h\\[\\e[0m\\]:"
+                + "\\[\\e[1;34m\\]\\w\\[\\e[0m\\]\\$ '");
         defaults.put("terminal.integrated.env.linux", environment);
     }
 

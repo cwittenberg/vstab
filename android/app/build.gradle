@@ -16,8 +16,8 @@ def signingReady = signingNames.every { System.getenv(it) }
 if (signingNames.any { System.getenv(it) } && !signingReady) {
     throw new GradleException('All four ANDROID signing variables must be provided together')
 }
-def releaseVersionCode = System.getenv('VSTAB_VERSION_CODE') ?: '21'
-def releaseVersionName = System.getenv('VSTAB_VERSION_NAME') ?: '0.2.2'
+def releaseVersionCode = System.getenv('VSTAB_VERSION_CODE') ?: '24'
+def releaseVersionName = System.getenv('VSTAB_VERSION_NAME') ?: '0.2.5'
 def runtimeAbi = System.getenv('VSTAB_RUNTIME_ABI') ?: 'arm64-v8a'
 def linuxHostAssets = file(System.getenv('VSTAB_LINUX_ASSETS') ?: '../../.local/linux-runtime/assets')
 def linuxGuestAssets = file(System.getenv('VSTAB_LINUX_ASSETS') ?: '../../.local/linux-runtime/guest/assets')

@@ -20,6 +20,9 @@ test('create/input identities prevent duplicate shells and duplicate command del
   manager.create({id, name: 'Repeated acknowledgement', cols: 90, rows: 27});
   assert.equal(spawned.length, 1);
   assert.equal(spawned[0].config.cwd, '/projects/α');
+  assert.equal(spawned[0].config.name, 'xterm-256color');
+  assert.deepEqual(spawned[0].config.env, {HOME: '/home/test', TERM: 'xterm-256color',
+    COLORTERM: 'truecolor', VSTAB_SESSION_ID: id});
   assert.equal(manager.input({sessionId: id, inputId, data: 'make\r'}).delivered, true);
   assert.equal(manager.input({sessionId: id, inputId, data: 'make\r'}).delivered, false);
   assert.deepEqual(spawned[0].child.writes, ['make\r']);
@@ -38,6 +41,19 @@ test('rename and resize retain process; exit retains transcript; only explicit s
   assert.equal(manager.list()[0].exitCode, 2);
   assert.throws(() => manager.input({sessionId: session.id, inputId: crypto.randomUUID(), data: 'x'}), /exited/);
   manager.stop({sessionId: session.id}); assert.deepEqual(manager.list(), []);
+});
+
+test('ANSI basic, indexed and RGB colors survive chunked live output and replay', () => {
+  const {manager, spawned} = fixture();
+  const session = manager.create({name: 'Colors', cols: 80, rows: 24});
+  const chunks = ['\x1b[31mred\x1b[0m ', '\x1b[38;5;208morange\x1b[0m ',
+    '\x1b[38;2;12;', '34;56mRGB Ω\x1b[0m\r\n'];
+  const events = [];
+  manager.on('data', event => events.push(event));
+  for (const chunk of chunks) spawned[0].child.data(chunk);
+  assert.deepEqual(events.map(event => event.data), chunks);
+  assert.deepEqual(events.map(event => event.sequence), [1, 2, 3, 4]);
+  assert.equal(manager.get(session.id).replay, chunks.join(''));
 });
 
 test('resource bounds, Unicode replay boundaries and invalid requests', async () => {

@@ -56,3 +56,9 @@ Both packaging paths then apply `patch-zoom-menu.py` to register Android's
 `zoomMenuPatch` records the hook source, input and output hashes; the underlying
 source-core provenance remains the build input. Run its checks with
 `python3 workbench/local/test-zoom-menu.py`.
+
+`patch-menu-stability.py` keeps menus open during Android keyboard resizing;
+`patch-window-menu.py` adds **File → Close Window** and removes the server-stop
+action. Both frontends record each hook's input and output hashes in `bundle.json`.
+Run their checks with `python3 workbench/local/test-menu-stability.py` and
+`python3 workbench/local/test-window-menu.py`.

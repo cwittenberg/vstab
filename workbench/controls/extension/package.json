@@ -51,6 +51,11 @@
         "icon": "$(add)"
       },
       {
+        "command": "vstab.ssh.addHostFromCommand",
+        "title": "Add SSH Host from Command...",
+        "category": "Remote-SSH"
+      },
+      {
         "command": "vstab.ssh.openConfig",
         "title": "Open SSH Configuration File...",
         "category": "Remote-SSH",
@@ -122,6 +127,11 @@
         "category": "vstab"
       },
       {
+        "command": "vstab.window.close",
+        "title": "Close Window",
+        "category": "File"
+      },
+      {
         "command": "vstab.documents.openFolder",
         "title": "Open Shared Folder...",
         "category": "vstab"
@@ -143,7 +153,7 @@
       },
       {
         "command": "vstab.files.connectAndroidStorage",
-        "title": "Connect Android storage…",
+        "title": "Connect Android storage\u2026",
         "category": "vstab",
         "enablement": "vstab.files.localWorkspace"
       },
@@ -152,6 +162,13 @@
         "title": "Paste from Android",
         "category": "vstab",
         "icon": "$(clippy)"
+      },
+      {
+        "command": "vstab.files.addAndroidFolder",
+        "title": "Add from Android filesystem",
+        "category": "File",
+        "icon": "$(folder-add)",
+        "enablement": "vstab.files.localWorkspace"
       }
     ],
     "keybindings": [
@@ -209,6 +226,10 @@
         {
           "command": "vstab.files.connectAndroidStorage",
           "when": "vstab.files.localWorkspace"
+        },
+        {
+          "command": "vstab.files.addAndroidFolder",
+          "when": "vstab.files.localWorkspace"
         }
       ],
       "view/title": [
@@ -226,6 +247,11 @@
           "command": "vstab.ssh.refresh",
           "when": "view == vstab.sshTargets",
           "group": "navigation@3"
+        },
+        {
+          "command": "vstab.files.addAndroidFolder",
+          "when": "view == workbench.explorer.fileView && vstab.files.localWorkspace",
+          "group": "1_workspace@2"
         }
       ],
       "view/item/context": [
@@ -304,6 +330,11 @@
         }
       ],
       "explorer/context": [
+        {
+          "command": "vstab.files.addAndroidFolder",
+          "when": "vstab.files.localWorkspace",
+          "group": "navigation@4"
+        },
         {
           "command": "vstab.files.connectAndroidStorage",
           "when": "vstab.files.localWorkspace",

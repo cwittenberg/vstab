@@ -146,7 +146,7 @@ async function main() {
   f.adb('reverse','tcp:22227','tcp:22227');
   f.adb('push',path.join(keys,'encrypted_ed25519'),'/sdcard/Download/'+filename);
   c=await f.CDP.connect();assert.equal(await c.evaluate('location.hostname'),'localhost');await trustFixture();
-  await f.command(c,'Remote-SSH: Add New SSH Host...');await c.waitFor(`document.querySelector('.quick-input-widget input')?.value !== '>'`);
+  await f.command(c,'Remote-SSH: Add SSH Host from Command...');await c.waitFor(`document.querySelector('.quick-input-widget input')?.value !== '>'`);
   await enter('ssh -o HostName=10.0.2.2 -o PreferredAuthentications=publickey -p 22227 developer@'+alias);
   await until(async()=>androidRead('files/home/.ssh/config').includes(alias));
   await f.command(c,'Remote-SSH: Import SSH Private Key...');

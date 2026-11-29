@@ -21,3 +21,11 @@ Android emulator screenshots.
 [Download the two-minute MP4](foreground-service-special-use.mp4) (1920×1200, 2.8 MB). Recorded from the signed Android release 0.1.3 (version code 4): start the local runtime, run a Node.js project, preview live server responses in Chrome while VStab is in the background, return through the ongoing notification, and use its Stop action.
 
 The silent video includes explanatory captions below the captured interface. Setup pauses are shortened; the final stopped screen is held from a genuine capture in the same session. Stop ends the local editor backend and foreground service; detached terminal jobs have separate controls.
+
+## All files access reviewer video
+
+[Download the captioned MP4](all-files-access-permission.mp4) (1:46, 1280×980, 2.3 MB). Shows the Android permission being granted, editing and saving a Downloads project, running Node.js and Git, and creating, renaming and deleting a temporary file.
+
+Recorded with VStab 0.2.3 (version code 22), a debug build on an Android emulator. Captions sit below the captured interface. The video combines two actual recordings with loading and typing pauses shortened and automation retries omitted.
+
+[Optional subtitle file](all-files-access-permission.srt) · [Suggested YouTube title and description](all-files-access-permission-youtube.txt)

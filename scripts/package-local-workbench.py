@@ -90,6 +90,9 @@ def package(legacy_assets, core, provenance_file, output):
         menu_hook = Path(__file__).resolve().parent.parent / 'workbench/local/patch-zoom-menu.py'
         local_entrypoint = local / 'static/out' / entrypoint
         manifest['zoomMenuPatch'] = runpy.run_path(str(menu_hook))['patch_file'](local_entrypoint)
+        hook_root = Path(__file__).resolve().parent.parent / 'workbench/local'
+        manifest['menuStabilityPatch'] = runpy.run_path(str(hook_root / 'patch-menu-stability.py'))['patch_file'](local_entrypoint)
+        manifest['windowMenuPatch'] = runpy.run_path(str(hook_root / 'patch-window-menu.py'))['patch_file'](local_entrypoint)
         files['static/out/' + entrypoint] = {'sha256': digest(local_entrypoint), 'bytes': local_entrypoint.stat().st_size}
         manifest['fileCount'] = len(files)
         manifest['sharedBackendAssets'] = shared

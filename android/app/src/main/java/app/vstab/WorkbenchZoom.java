@@ -67,7 +67,7 @@ final class WorkbenchZoom {
         // every rendered font/control. Text zoom and CSS transforms do not.
         // Wide viewport support must be enabled to allow scales below 100%.
         view.evaluateJavascript("(()=>{const m=document.querySelector('meta[name=\"viewport\"]');"
-                + "if(!m)return;m.content='" + viewport(level) + "';"
+                + "if(!m||m.content==='" + viewport(level) + "')return;m.content='" + viewport(level) + "';"
                 + "requestAnimationFrame(()=>requestAnimationFrame(()=>window.dispatchEvent(new Event('resize'))));})()", null);
     }
 }

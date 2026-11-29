@@ -1,0 +1,64 @@
+1
+00:00:00,000 --> 00:00:04,003
+An existing project in Android Downloads.
+Android Files shows the project outside VStab private storage.
+
+2
+00:00:04,003 --> 00:00:17,206
+The user chooses Connect Android storage.
+This connects shared device files to the local development workspace.
+
+3
+00:00:17,206 --> 00:00:30,391
+Android controls the All files access permission.
+The switch is initially off. Access is granted by the user in Android Settings.
+
+4
+00:00:30,391 --> 00:00:36,802
+Enable Allow access to manage all files for VStab.
+The user explicitly grants access to shared storage.
+
+5
+00:00:36,802 --> 00:00:43,644
+Return to VStab: Android storage is connected.
+Downloads is available at /mnt/android/shared/Download.
+
+6
+00:00:43,644 --> 00:00:49,640
+Open the Android Downloads project in VStab.
+The editor uses the shared-storage project path, not an imported private copy.
+
+7
+00:00:49,640 --> 00:00:58,012
+Open the Android Downloads project in VStab.
+The editor uses the shared-storage project path, not an imported private copy.
+
+8
+00:00:58,012 --> 00:01:07,187
+Edit and save the source file directly in Android Downloads.
+The changed file stays in the original shared-storage project folder.
+
+9
+00:01:07,187 --> 00:01:10,166
+Run the saved project and inspect its Git change.
+Node.js and Git use the same files stored in Android Downloads.
+
+10
+00:01:10,166 --> 00:01:19,263
+Run the saved project and inspect its Git change.
+Node.js and Git use the same files stored in Android Downloads.
+
+11
+00:01:19,263 --> 00:01:28,592
+Create and rename a file from the terminal.
+The renamed file is in the Android Downloads project.
+
+12
+00:01:28,592 --> 00:01:37,011
+Delete the temporary demo file.
+The saved source file is retained; only the temporary file is removed.
+
+13
+00:01:37,011 --> 00:01:45,643
+Android Files shows the same project after saving.
+app.js remains in Downloads. VStab edited the original shared file.

@@ -120,7 +120,7 @@ final class LocalRuntimeManager {
                         if (broker != null) broker.revoke(AndroidSharedStorage.ROOT_ID);
                         sharedStorageBroker = null; sharedStorageVerifiedBroker = null;
                         if (activate) throw new SecurityException("Allow Android shared-storage access first.");
-                    } else if (activate || AndroidSharedStorage.isEnabled(context) && ready != null) {
+                    } else if (activate || ready != null) {
                         if (broker == null || ready == null) throw new IllegalStateException("Open your local Linux workspace before connecting Android storage.");
                         mountAndroidSharedStorage(broker);
                         if (sharedStorageVerifiedBroker != broker) {
@@ -133,7 +133,10 @@ final class LocalRuntimeManager {
                             if (sharedStorageVerifiedBroker == broker) sharedStorageVerifiedBroker = null;
                             return;
                         }
-                        if (activate) AndroidSharedStorage.setEnabled(context, true);
+                        // The Android grant is the user's access choice. It can
+                        // also be granted directly in Settings, without first
+                        // running the workbench command that sets this flag.
+                        AndroidSharedStorage.setEnabled(context, true);
                     }
                     JSONObject result = androidStorageStatus();
                     if (completed.compareAndSet(false, true)) {
@@ -412,7 +415,7 @@ final class LocalRuntimeManager {
             check(operation); ready = completed; starting = false;
             // Dynamic FUSE roots refresh independently. Optional storage cannot
             // hold up normal Linux boot, including a stale or missing volume.
-            if (AndroidSharedStorage.isEnabled(context)) refreshAndroidSharedStorage();
+            if (AndroidSharedStorage.isGranted(context)) refreshAndroidSharedStorage();
             publish(operation, "Workspace ready");
             main.post(() -> { if (operation == generation.get()) for (Observer observer : observers) observer.onLocalRuntimeReady(completed); });
             for (android.content.UriPermission grant : context.getContentResolver().getPersistedUriPermissions()) {

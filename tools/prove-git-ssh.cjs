@@ -146,7 +146,7 @@ async function trustFixture() {
   f.adb('push', path.join(keys, 'encrypted_ed25519'), '/sdcard/Download/' + filename);
   let configuration = read('files/home/.ssh/config');
   if (!configuration.includes('10.0.2.2')) {
-    await f.command(c, 'Remote-SSH: Add New SSH Host...');
+    await f.command(c, 'Remote-SSH: Add SSH Host from Command...');
     await c.waitFor('document.querySelector(".quick-input-widget input")?.value !== ">"');
     await enter('ssh -p 22227 developer@10.0.2.2');
     await until(async () => read('files/home/.ssh/config').includes('10.0.2.2'));

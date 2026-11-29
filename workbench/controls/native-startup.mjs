@@ -8,9 +8,9 @@ const MAX_PENDING = 64;
 const METHODS = new Set([
   'ssh.getState', 'ssh.readConfig', 'ssh.writeConfig', 'ssh.addHost', 'ssh.removeHost',
   'ssh.connect', 'ssh.disconnect', 'ssh.reconnect', 'ssh.recordWorkspace',
-  'ssh.importKey', 'ssh.respondPrompt', 'workspace.local', 'app.about', 'window.new',
+  'ssh.importKey', 'ssh.pickKey', 'ssh.respondPrompt', 'workspace.local', 'app.about', 'window.new',
   'documents.getState', 'documents.pickFolder', 'documents.pickFile', 'documents.openApproved', 'documents.sync', 'documents.resolve',
-  'files.paste', 'files.connectAndroidStorage', 'window.zoom'
+  'files.paste', 'files.connectAndroidStorage', 'window.zoom', 'window.close'
 ]);
 const TRANSFER_METHODS = new Set(['files.clipboard', 'files.read', 'files.release',
   'files.downloadBegin', 'files.downloadWrite', 'files.downloadFinish', 'files.abort']);

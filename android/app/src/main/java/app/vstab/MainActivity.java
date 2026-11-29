@@ -103,7 +103,7 @@ public class MainActivity extends Activity implements ConnectionController.Obser
     private final java.util.Map<WebView, AuthCallbackServer> authCallbacks = new java.util.IdentityHashMap<>();
     private final java.util.concurrent.ExecutorService keyWorker = java.util.concurrent.Executors.newSingleThreadExecutor();
     private String sshPhase = "disconnected", sshMessage = "", sshProfileId = "", sshConnectionId = "";
-    private String importHostId;
+    private PendingSshKey pendingSshKey;
     private String formHostId;
     private android.os.FileObserver configObserver;
     private PendingSshPrompt pendingSshPrompt;
@@ -116,6 +116,14 @@ public class MainActivity extends Activity implements ConnectionController.Obser
         String id, connectionId;
         WebView source;
         Consumer<JSONObject> callback;
+        Runnable timeout;
+    }
+
+    private static final class PendingSshKey {
+        String profileId;
+        WebView source;
+        Consumer<JSONObject> success;
+        Consumer<NativeSshBridge.Failure> failure;
         Runnable timeout;
     }
 
@@ -550,6 +558,7 @@ public class MainActivity extends Activity implements ConnectionController.Obser
                 publishSshState();
             }
             @Override public void onPageStarted(WebView view, String url, android.graphics.Bitmap icon) {
+                cancelSshKey(view);
                 fileTransfers.invalidate(view);
                 // Even a same-origin workbench reload replaces its JS context.
                 if (pendingSshPrompt != null && pendingSshPrompt.source == view) cancelSshPrompt();
@@ -958,6 +967,14 @@ public class MainActivity extends Activity implements ConnectionController.Obser
     }
 
     @Override public boolean dispatchKeyEvent(KeyEvent event) {
+        // Android falls back to Back for an unhandled physical Escape. Let
+        // Chromium deliver both halves to the focused workbench, then consume
+        // them even when the editor has nothing to dismiss.
+        if (event.getKeyCode() == KeyEvent.KEYCODE_ESCAPE && web != null && active != null
+                && !formOpen && web.isShown() && NativeSshBridge.matchesOrigin(web.getUrl(), active.origin)) {
+            web.dispatchKeyEvent(event);
+            return true;
+        }
         if (handleZoomKey(event)) return true;
         return super.dispatchKeyEvent(event);
     }
@@ -997,10 +1014,18 @@ public class MainActivity extends Activity implements ConnectionController.Obser
         // Android's view layout and Chromium's visual viewport settle on
         // separate frames during IME/window animations. Notify the ordinary
         // workbench layout listener after the real browser viewport updates;
-        // never synthesize dimensions or alter editor DOM/model state.
+        // never synthesize dimensions or alter editor DOM/model state. Skip
+        // dimensions already handled by Chromium's own resize event: an
+        // unchanged-viewport notification can otherwise dismiss an open menu.
         target.postOnAnimation(() -> {
             if (!target.isAttachedToWindow() || target.getWidth() == 0 || target.getHeight() == 0) return;
-            target.evaluateJavascript("requestAnimationFrame(()=>window.dispatchEvent(new Event('resize')))", null);
+            target.evaluateJavascript("requestAnimationFrame(()=>{"
+                    + "const state=window.__vstabViewport;"
+                    + "if(!state){window.__vstabViewport={width:innerWidth,height:innerHeight};"
+                    + "addEventListener('resize',()=>{const s=window.__vstabViewport;"
+                    + "s.width=innerWidth;s.height=innerHeight;});return;}"
+                    + "if(state.width!==innerWidth||state.height!==innerHeight)"
+                    + "window.dispatchEvent(new Event('resize'));})", null);
         });
     }
 
@@ -1056,24 +1081,44 @@ public class MainActivity extends Activity implements ConnectionController.Obser
             return;
         }
         if (request == PICK_HOST_KEY) {
-            String profileId = importHostId; importHostId = null;
-            if (profileId == null || result != RESULT_OK || data == null || data.getData() == null) return;
+            PendingSshKey pending = pendingSshKey;
+            if (pending == null) return;
+            if (result != RESULT_OK || data == null || data.getData() == null) {
+                finishSshKey(pending, null, new NativeSshBridge.Failure("Cancelled", "The Android key picker was cancelled."));
+                return;
+            }
             Uri selected = data.getData();
             keyWorker.execute(() -> {
                 try {
                     String imported = NativeSshKeys.importKey(this, selected);
-                    SshConfigStore.Host configured = savedHosts.config.find(profileId);
-                    if (configured == null) throw new java.io.IOException("The SSH host was removed before key import finished.");
-                    java.util.List<String> identities = new java.util.ArrayList<>(configured.identityPaths);
-                    identities.remove(imported); identities.add(0, imported);
-                    String authMethods = configured.preferredAuthentications;
-                    if (!java.util.Arrays.asList(authMethods.split(",")).contains("publickey"))
-                        authMethods = "publickey" + (authMethods.isEmpty() ? "" : "," + authMethods);
-                    savedHosts.config.saveHost(configured.id, configured.alias, configured.hostname, configured.port,
-                            configured.user, identities, configured.identitiesOnly, authMethods);
-                    savedHosts.clearMigrationKey(profileId);
-                    runOnUiThread(() -> { publishConfig(); Toast.makeText(this, "SSH key imported privately. Its original encryption is preserved.", Toast.LENGTH_LONG).show(); });
-                } catch (Exception error) { runOnUiThread(() -> Toast.makeText(this, error.getMessage(), Toast.LENGTH_LONG).show()); }
+                    runOnUiThread(() -> {
+                        try {
+                            if (pendingSshKey != pending || pending.source != web || isFinishing() || isDestroyed()) {
+                                finishSshKey(pending, null, new NativeSshBridge.Failure("Cancelled", "The SSH window changed."));
+                                return;
+                            }
+                            if (pending.profileId != null) {
+                                SshConfigStore.Host configured = savedHosts.config.find(pending.profileId);
+                                if (configured == null) throw new java.io.IOException("The SSH host was removed before key import finished.");
+                                java.util.List<String> identities = new java.util.ArrayList<>(configured.identityPaths);
+                                identities.remove(imported); identities.add(0, imported);
+                                String authMethods = configured.preferredAuthentications;
+                                if (!java.util.Arrays.asList(authMethods.split(",")).contains("publickey"))
+                                    authMethods = "publickey" + (authMethods.isEmpty() ? "" : "," + authMethods);
+                                savedHosts.config.saveHost(configured.id, configured.alias, configured.hostname, configured.port,
+                                        configured.user, identities, configured.identitiesOnly, authMethods);
+                                savedHosts.clearMigrationKey(pending.profileId);
+                                publishConfig();
+                            }
+                            finishSshKey(pending, new JSONObject().put("identityFile", imported)
+                                    .put("linuxPath", "/mnt/android/app/ssh/" + imported.substring("~/.ssh/".length())), null);
+                        } catch (Exception error) {
+                            finishSshKey(pending, null, new NativeSshBridge.Failure("Unavailable", error.getMessage()));
+                        }
+                    });
+                } catch (Exception error) {
+                    runOnUiThread(() -> finishSshKey(pending, null, new NativeSshBridge.Failure("InvalidKey", error.getMessage())));
+                }
             });
             return;
         }
@@ -1162,6 +1207,14 @@ public class MainActivity extends Activity implements ConnectionController.Obser
     private void handleSshRequest(WebView source, String method, JSONObject params,
                                   Consumer<JSONObject> success, Consumer<NativeSshBridge.Failure> failure) {
         try {
+            if (method.equals("window.close")) {
+                if (source != web || active == null || formOpen || !source.isShown()
+                        || !NativeSshBridge.matchesOrigin(source.getUrl(), active.origin)) {
+                    failure.accept(new NativeSshBridge.Failure("Unavailable", "Use the active workspace to close its window.")); return;
+                }
+                success.accept(new JSONObject().put("closed", true));
+                source.post(this::finish); return;
+            }
             if (method.equals("window.zoom")) {
                 if (source != web || active == null || formOpen || !source.isShown()
                         || !NativeSshBridge.matchesOrigin(source.getUrl(), active.origin)) {
@@ -1254,17 +1307,21 @@ public class MainActivity extends Activity implements ConnectionController.Obser
                     setSshPhase("connected", "Connected to " + changed.host);
                     return;
                 }
-                case "ssh.importKey": {
-                    String id = params.getString("profileId");
-                    if (savedHosts.find(id) == null) { failure.accept(new NativeSshBridge.Failure("FileNotFound", "This SSH host was removed from config.")); return; }
-                    if (importHostId != null) throw new IllegalArgumentException("Finish the current SSH key picker first.");
-                    success.accept(new JSONObject().put("accepted", true));
-                    postSshUi(source, () -> {
-                        importHostId = id;
-                        try { startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT).setType("*/*")
-                                .addCategory(Intent.CATEGORY_OPENABLE).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION), PICK_HOST_KEY); }
-                        catch (ActivityNotFoundException unavailable) { importHostId = null; Toast.makeText(this, "No Android document picker is available.", Toast.LENGTH_LONG).show(); }
-                    }); return;
+                case "ssh.pickKey": case "ssh.importKey": {
+                    String id = method.equals("ssh.importKey") ? params.getString("profileId") : null;
+                    if (id != null && savedHosts.find(id) == null) { failure.accept(new NativeSshBridge.Failure("FileNotFound", "This SSH host was removed from config.")); return; }
+                    if (pendingSshKey != null) throw new IllegalArgumentException("Finish the current SSH key picker first.");
+                    PendingSshKey pending = new PendingSshKey();
+                    pending.profileId = id; pending.source = source; pending.success = success; pending.failure = failure;
+                    pending.timeout = () -> finishSshKey(pending, null, new NativeSshBridge.Failure("Cancelled", "Choose an SSH key again when you are ready."));
+                    pendingSshKey = pending;
+                    root.postDelayed(pending.timeout, 110000);
+                    try { startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT).setType("*/*")
+                            .addCategory(Intent.CATEGORY_OPENABLE).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION), PICK_HOST_KEY); }
+                    catch (ActivityNotFoundException unavailable) {
+                        finishSshKey(pending, null, new NativeSshBridge.Failure("Unavailable", "No Android document picker is available."));
+                    }
+                    return;
                 }
                 case "app.about":
                     success.accept(new JSONObject().put("accepted", true)); postSshUi(source, this::showNotices); return;
@@ -1453,6 +1510,7 @@ public class MainActivity extends Activity implements ConnectionController.Obser
     }
 
     private void destroyWorkbench(WebView target) {
+        cancelSshKey(target);
         if (pendingAndroidStorage != null && pendingAndroidStorage.source == target) cancelAndroidStorageRequest();
         AuthCallbackServer callbacks = authCallbacks.remove(target);
         if (callbacks != null) callbacks.close();
@@ -1639,6 +1697,8 @@ public class MainActivity extends Activity implements ConnectionController.Obser
     }
 
     @Override protected void onDestroy() {
+        if (pendingSshKey != null) finishSshKey(pendingSshKey, null,
+                new NativeSshBridge.Failure("Cancelled", "The SSH window was closed."));
         cancelAndroidStorageRequest();
         clearRuntimeProgressViews();
         cancelSshPrompt();
@@ -1757,6 +1817,18 @@ public class MainActivity extends Activity implements ConnectionController.Obser
         PendingAndroidStorage pending = pendingAndroidStorage;
         if (pending != null) finishAndroidStorage(pending, null,
                 new NativeSshBridge.Failure("Cancelled", "Android storage connection was cancelled."));
+    }
+
+    private void finishSshKey(PendingSshKey pending, JSONObject result, NativeSshBridge.Failure failure) {
+        if (pendingSshKey != pending) return;
+        pendingSshKey = null;
+        root.removeCallbacks(pending.timeout);
+        if (failure == null) pending.success.accept(result); else pending.failure.accept(failure);
+    }
+
+    private void cancelSshKey(WebView source) {
+        if (pendingSshKey != null && pendingSshKey.source == source) finishSshKey(pendingSshKey, null,
+                new NativeSshBridge.Failure("Cancelled", "The SSH window changed. Choose the key again."));
     }
 
     private TextView label(String value) {

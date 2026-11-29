@@ -36,7 +36,7 @@ async function main() {
   try {
     client = await f.CDP.connect();
     assert.equal(await client.evaluate('location.hostname'), 'localhost');
-    await f.command(client, 'Remote-SSH: Add New SSH Host...');
+    await f.command(client, 'Remote-SSH: Add SSH Host from Command...');
     await client.waitFor(`document.body.innerText.includes('Enter an SSH connection command')`);
     await client.click('.quick-input-widget input');
     await f.typeKeys(client, `ssh -o HostName=${fixture.emulatorHost} -o PreferredAuthentications=password -p ${fixture.port} ${fixture.username}@${alias}`);

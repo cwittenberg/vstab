@@ -18,8 +18,8 @@ python3 tools/build-android-release.py
 ```
 
 The script builds and verifies a signed Play bundle and APK, runs release lint,
-and writes `dist/vstab-0.2.2-21-arm64-v8a.aab`,
-`dist/vstab-0.2.2-21-arm64-v8a.apk` and checksums.
+and writes `dist/vstab-0.2.5-24-arm64-v8a.aab`,
+`dist/vstab-0.2.5-24-arm64-v8a.apk` and checksums.
 Upload the `.aab` to Google Play; use the `.apk` for direct installation.
 Building does not publish the app.
 

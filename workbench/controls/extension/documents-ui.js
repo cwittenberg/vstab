@@ -19,7 +19,7 @@ function registerDocumentCommands(vscode, context, native, beforeNavigate = asyn
     catch (error) { if (error.code !== 'Cancelled') await vscode.window.showErrorMessage(error.message); }
   };
   const register = (name, action) => context.subscriptions.push(vscode.commands.registerCommand(name, guarded(action)));
-  register('vstab.files.connectAndroidStorage', async () => {
+  async function connectStorage() {
     if (!localWorkspace(await native.request('documents.getState'))) return;
     const result = await vscode.window.withProgress({location: vscode.ProgressLocation.Notification,
       title: 'Connecting Android storage…', cancellable: false}, () => native.request('files.connectAndroidStorage'));
@@ -29,6 +29,26 @@ function registerDocumentCommands(vscode, context, native, beforeNavigate = asyn
       await vscode.window.showInformationMessage('Android storage is not ready yet. Run Connect Android storage again to retry.');
       return;
     }
+    return mountPath;
+  }
+  register('vstab.files.addAndroidFolder', async () => {
+    const mountPath = await connectStorage();
+    if (!mountPath) return;
+    const folders = await vscode.window.showOpenDialog({title: 'Add from Android filesystem',
+      openLabel: 'Open folder', canSelectFiles: false, canSelectFolders: true, canSelectMany: false,
+      defaultUri: remoteUri(mountPath + '/')});
+    if (!folders?.length || !localWorkspace(await native.request('documents.getState'))) return;
+    const folder = folders[0];
+    const current = vscode.workspace.workspaceFolders || [];
+    if (current.some(item => item.uri.toString() === folder.toString())) return;
+    // The local core exposes file: URIs while retaining a remote authority;
+    // its generic add-root path filters those URIs out without an error.
+    // Ordinary folder navigation also persists this Android folder natively.
+    if (await beforeNavigate()) await vscode.commands.executeCommand('vscode.openFolder', folder, {forceNewWindow: false});
+  });
+  register('vstab.files.connectAndroidStorage', async () => {
+    const mountPath = await connectStorage();
+    if (!mountPath) return;
     const action = await vscode.window.showInformationMessage(
       'Android storage is available at ' + mountPath + '. Downloads: ' + mountPath + '/Download.',
       'Copy path', 'Open in terminal');
@@ -51,6 +71,9 @@ function registerDocumentCommands(vscode, context, native, beforeNavigate = asyn
     });
   }
   register('vstab.window.new', () => native.request('window.new'));
+  register('vstab.window.close', async () => {
+    if (await beforeNavigate()) await native.request('window.close');
+  });
   register('vstab.documents.sync', () => native.request('documents.sync'));
   register('vstab.documents.review', async () => {
     const state = await native.request('documents.getState');
