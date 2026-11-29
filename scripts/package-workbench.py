@@ -239,6 +239,7 @@ def main():
         patch_function = runpy.run_path(str(patcher))['patch']
         workbench_js.write_text(patch_function(workbench_js.read_text()))
         embedding_patch = {'source': 'workbench/local/patch-workbench.py', 'originalSha256': original_digest, 'patchedSha256': digest(workbench_js)}
+        zoom_menu_patch = runpy.run_path(str(root / 'workbench/local/patch-zoom-menu.py'))['patch_file'](workbench_js)
         # Rich browser builtin outputs are produced from the exact official
         # source commit by prepare-web-extensions.sh, independently of the
         # matched core client/agent binaries.
@@ -328,6 +329,7 @@ def main():
             'remoteConfigurationDefaults': configuration,
             'packagedBuiltinExtensions': sorted(packaged_builtin_extensions),
             'embeddingPatch': embedding_patch,
+            'zoomMenuPatch': zoom_menu_patch,
             'officialWebExtensionsBuild': web_build_provenance,
             'controlsRuntimeFiles': controls_files,
             'userDataPathRule': 'ready.home + /.local/share/vstab/user-data',

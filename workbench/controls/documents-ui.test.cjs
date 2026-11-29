@@ -14,7 +14,7 @@ function harness(initial = {}, {folder = '/tablet/project', beforeNavigate = asy
   let state = {local: true, folderPath: folder, name: 'Project', message: 'Synchronized', conflicts: [], ...initial};
   const commands = new Map(), requests = [], executed = [], shown = [], warnings = [], information = [], errors = [];
   let pickResult, storageResult, informationAction, commandFailure, quickPick, decision, poll, cancelledTimer = false;
-  const clipboard = [], terminals = [], contextValues = new Map();
+  const clipboard = [], terminals = [], progress = [], contextValues = new Map();
   const status = {visible: false, show() { this.visible = true; }, hide() { this.visible = false; }, dispose() {}};
   const context = {subscriptions: []};
   const native = {async request(method, params = {}) {
@@ -26,7 +26,7 @@ function harness(initial = {}, {folder = '/tablet/project', beforeNavigate = asy
     return {accepted: true};
   }};
   const vscode = {
-    Uri: {from(value) { return {...value}; }}, StatusBarAlignment: {Left: 1},
+    Uri: {from(value) { return {...value}; }}, StatusBarAlignment: {Left: 1}, ProgressLocation: {Notification: 15},
     workspace: {workspaceFolders: hasWorkspace ? [{uri: {scheme, authority, path: folder}}] : undefined},
     env: {clipboard: {async writeText(value) { clipboard.push(value); }}},
     commands: {
@@ -38,6 +38,7 @@ function harness(initial = {}, {folder = '/tablet/project', beforeNavigate = asy
     },
     window: {
       createStatusBarItem() { return status; },
+      async withProgress(options, task) { progress.push(plain(options)); return task(); },
       async showTextDocument(uri) { shown.push(plain(uri)); },
       async showWarningMessage(message, ...actions) { warnings.push({message, actions}); return decision; },
       async showInformationMessage(message) { information.push(message); return informationAction; },
@@ -57,7 +58,7 @@ function harness(initial = {}, {folder = '/tablet/project', beforeNavigate = asy
   }, {filename: 'documents-ui.js'});
   module.exports.registerDocumentCommands(vscode, context, native, beforeNavigate, {localWindow});
   return {
-    commands, requests, executed, shown, warnings, information, errors, status, vscode, clipboard, terminals, contextValues,
+    commands, requests, executed, shown, warnings, information, errors, status, vscode, clipboard, terminals, progress, contextValues,
     setState(next) { state = {...state, ...next}; },
     setPick(next) { pickResult = next; },
     setStorage(next) { storageResult = next; },
@@ -230,18 +231,23 @@ test('shared conflict review cannot diff tablet paths against a remote SSH backe
 
 test('Android storage shows the real mount and only copies or opens a terminal on an explicit action', async t => {
   const h = harness(); t.after(() => h.dispose()); await tick();
+  // The UI extension host has no remote authority in local Linux workspaces.
+  h.vscode.window.createTerminal = () => { throw new Error('NotSupported'); };
   h.setStorage({granted: true, mounted: true, mountPath: '/mnt/android/shared'});
   await h.commands.get('vstab.files.connectAndroidStorage')();
   assert.equal(h.contextValues.get('vstab.files.localWorkspace'), true);
+  assert.deepEqual(h.progress[0], {location: 15, title: 'Connecting Android storage…', cancellable: false});
   assert.match(h.information.at(-1), /\/mnt\/android\/shared\/Download/);
   assert.deepEqual(h.terminals, []); assert.deepEqual(h.clipboard, []);
+  assert.deepEqual(h.executed, []);
   h.setInformationAction('Copy path');
   await h.commands.get('vstab.files.connectAndroidStorage')();
   assert.deepEqual(h.clipboard, ['/mnt/android/shared']); assert.deepEqual(h.terminals, []);
+  assert.deepEqual(h.executed, []);
   h.setInformationAction('Open in terminal');
   await h.commands.get('vstab.files.connectAndroidStorage')();
-  assert.equal(h.terminals.length, 1); assert.equal(h.terminals[0].shown, true);
-  assert.deepEqual(h.terminals[0].sent, [["cd -- '/mnt/android/shared'", true]]);
+  assert.deepEqual(h.executed, [{id: 'workbench.action.terminal.newWithCwd', args: [{cwd: '/mnt/android/shared'}]}]);
+  assert.deepEqual(h.errors, []);
 });
 
 test('Android storage cancellation and denied or incomplete grants never advertise an available mount', async t => {
@@ -251,13 +257,17 @@ test('Android storage cancellation and denied or incomplete grants never adverti
   assert.deepEqual(h.errors, []);
   h.setFailure(null);
   for (const result of [{granted: false, mountPath: '/mnt/android/shared'}, {granted: true},
+      {granted: true, mountPath: '/mnt/android/shared'},
       {granted: true, mounted: false, mountPath: '/mnt/android/shared'},
       {granted: true, mountPath: "/mnt/android/shared'; unwanted-command"}]) {
     h.setStorage(result); h.setInformationAction('Open in terminal');
     await h.commands.get('vstab.files.connectAndroidStorage')();
   }
   assert.ok(!h.information.some(message => message.includes('is available at')));
+  assert.match(h.information.at(-1), /retry/);
+  assert.ok(!h.information.some(message => /restart/i.test(message)));
   assert.deepEqual(h.terminals, []); assert.deepEqual(h.clipboard, []);
+  assert.deepEqual(h.executed, []);
 });
 
 test('Android storage stays hidden and cannot invoke permissions from SSH or an unknown window', async t => {
@@ -269,10 +279,11 @@ test('Android storage stays hidden and cannot invoke permissions from SSH or an 
     assert.deepEqual(h.terminals, []);
   }
   const h = harness(); t.after(() => h.dispose()); await tick();
-  h.setStorage({granted: true, mountPath: '/mnt/android/shared'});
+  h.setStorage({granted: true, mounted: true, mountPath: '/mnt/android/shared'});
   h.vscode.window.showInformationMessage = async () => { h.setState({local: false}); return 'Open in terminal'; };
   await h.commands.get('vstab.files.connectAndroidStorage')();
   assert.deepEqual(h.terminals, [], 'Changing to SSH while the message is open cannot run a tablet path remotely.');
+  assert.deepEqual(h.executed, []);
 });
 
 test('Android storage is discoverable only through supported local Command Palette and Explorer menu contributions', () => {

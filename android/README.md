@@ -18,8 +18,8 @@ python3 tools/build-android-release.py
 ```
 
 The script builds and verifies a signed Play bundle and APK, runs release lint,
-and writes `dist/vstab-0.2.0-5-arm64-v8a.aab`,
-`dist/vstab-0.2.0-5-arm64-v8a.apk` and checksums.
+and writes `dist/vstab-0.2.2-21-arm64-v8a.aab`,
+`dist/vstab-0.2.2-21-arm64-v8a.apk` and checksums.
 Upload the `.aab` to Google Play; use the `.apk` for direct installation.
 Building does not publish the app.
 
@@ -57,6 +57,28 @@ generated classes retain the `app.vstab` namespace; the launcher component is
 - Use **vstab: Open Shared Folder...** for an Android folder, or **Open with → VStab** for a file.
 - Editing and installed local tools work offline. Downloads and cloud services need a connection.
 
+The editor keeps its status bar visible and hides Android's bottom navigation
+strip to leave more room for your work. Swipe from the edge to reveal system navigation.
+
+### Android files in the local terminal
+
+Run **vstab: Connect Android storage…** from the Command Palette and allow file
+access in Android's permission screen. Then use:
+
+```sh
+cd /mnt/android/shared/Download
+ls
+```
+
+The shared drive is `/mnt/android/shared`; Linux's own home is still `$HOME`.
+This mount belongs to the local Linux environment, not to a remote SSH host.
+Cancelling or denying access leaves the existing workspace usable. Other apps'
+private Android storage is not exposed. Picked files and folders remain available
+through **Open Android File…** and **Open Shared Folder…** without broad access.
+
+This optional feature declares `MANAGE_EXTERNAL_STORAGE`. A Play release needs
+the corresponding [permissions declaration and approval](https://support.google.com/googleplay/android-developer/answer/10467955).
+
 The local environment is Debian 13. Its terminal runs as `dev`; use `sudo`
 to manage Linux packages:
 
@@ -67,6 +89,16 @@ sudo apt install <package>
 ```
 
 Replace `<package>` with a package name, for example `hello`.
+
+## Workbench zoom
+
+Use **Ctrl++** (or **Ctrl+=**) and **Ctrl+-** to resize the whole editor,
+including menus, sidebar and terminal. The same actions are available under
+**View → Appearance → Zoom In / Zoom Out / Reset Zoom**. The size is remembered
+across restarts and shared by local and SSH workspaces. **Ctrl+Numpad0** resets
+zoom; **Ctrl+0** keeps its normal sidebar-focus action.
+
+Use the menu if your Android device reserves a keyboard shortcut.
 
 ## Remote SSH
 

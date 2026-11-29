@@ -21,6 +21,22 @@ function harness(origin = 'http://localhost:35721', options = {}) {
 }
 const request = (id, method = 'ssh.getState', params = {}) => ({v: 1, id, method, params});
 
+test('zoom menu commands cross the real first-party worker and native ports', async () => {
+  const h = harness();
+  try {
+    const native = h.attach();
+    for (const [index, action] of ['in', 'out', 'reset'].entries()) {
+      const message = request(index + 1, 'window.zoom', {action});
+      const received = once(native, 'message');
+      h.worker.postMessage(message);
+      assert.deepEqual(JSON.parse((await received)[0]), message);
+      const response = once(h.worker, 'message');
+      native.postMessage(JSON.stringify({v: 1, id: message.id, ok: true, result: {level: 0}}));
+      assert.equal((await response)[0].result.level, 0);
+    }
+  } finally { h.close(); }
+});
+
 test('explicit Android storage connection crosses the scoped first-party native channel', async () => {
   const h = harness();
   try {

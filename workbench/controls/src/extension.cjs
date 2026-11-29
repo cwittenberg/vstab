@@ -179,6 +179,9 @@ function activate(context) {
     finally { prompts.delete(prompt.id); }
   }
   const commands = {
+    'workbench.action.zoomIn': () => native.request('window.zoom', {action: 'in'}),
+    'workbench.action.zoomOut': () => native.request('window.zoom', {action: 'out'}),
+    'workbench.action.zoomReset': () => native.request('window.zoom', {action: 'reset'}),
     'vstab.ssh.connect': connect, 'vstab.ssh.addHost': addHost, 'vstab.ssh.openConfig': openConfig, 'vstab.ssh.editHost': openConfig,
     'vstab.ssh.refresh': refresh, 'vstab.ssh.showHosts': () => vscode.commands.executeCommand('workbench.view.extension.vstab-remote-explorer'),
     'vstab.ssh.browse': openStandardFolder,

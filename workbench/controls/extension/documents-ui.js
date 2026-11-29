@@ -21,11 +21,12 @@ function registerDocumentCommands(vscode, context, native, beforeNavigate = asyn
   const register = (name, action) => context.subscriptions.push(vscode.commands.registerCommand(name, guarded(action)));
   register('vstab.files.connectAndroidStorage', async () => {
     if (!localWorkspace(await native.request('documents.getState'))) return;
-    const result = await native.request('files.connectAndroidStorage');
+    const result = await vscode.window.withProgress({location: vscode.ProgressLocation.Notification,
+      title: 'Connecting Android storage…', cancellable: false}, () => native.request('files.connectAndroidStorage'));
     if (result?.granted !== true) return;
     const mountPath = '/mnt/android/shared';
-    if (result.mountPath !== mountPath || result.mounted === false) {
-      await vscode.window.showInformationMessage('Android storage access is allowed. Restart Linux to finish connecting it.');
+    if (result.mountPath !== mountPath || result.mounted !== true) {
+      await vscode.window.showInformationMessage('Android storage is not ready yet. Run Connect Android storage again to retry.');
       return;
     }
     const action = await vscode.window.showInformationMessage(
@@ -33,9 +34,7 @@ function registerDocumentCommands(vscode, context, native, beforeNavigate = asyn
       'Copy path', 'Open in terminal');
     if (action === 'Copy path') await vscode.env.clipboard.writeText(mountPath);
     else if (action === 'Open in terminal' && localWorkspace(await native.request('documents.getState'))) {
-      const terminal = vscode.window.createTerminal({name: 'Android storage'});
-      terminal.show();
-      terminal.sendText("cd -- '" + mountPath + "'", true);
+      await vscode.commands.executeCommand('workbench.action.terminal.newWithCwd', {cwd: mountPath});
     }
   });
   for (const [command, method] of [['vstab.documents.openFolder', 'documents.pickFolder'], ['vstab.documents.openFile', 'documents.pickFile']]) {

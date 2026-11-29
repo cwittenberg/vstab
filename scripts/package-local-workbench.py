@@ -9,6 +9,7 @@ import argparse
 import hashlib
 import json
 from pathlib import Path, PurePosixPath
+import runpy
 import shutil
 import tempfile
 
@@ -86,6 +87,10 @@ def package(legacy_assets, core, provenance_file, output):
                 files.pop(key, None)
                 shared[key] = {**record, 'backendPath': manifest['staticPrefix'].rstrip('/') + '/out/' + name}
         manifest['files'] = files
+        menu_hook = Path(__file__).resolve().parent.parent / 'workbench/local/patch-zoom-menu.py'
+        local_entrypoint = local / 'static/out' / entrypoint
+        manifest['zoomMenuPatch'] = runpy.run_path(str(menu_hook))['patch_file'](local_entrypoint)
+        files['static/out/' + entrypoint] = {'sha256': digest(local_entrypoint), 'bytes': local_entrypoint.stat().st_size}
         manifest['fileCount'] = len(files)
         manifest['sharedBackendAssets'] = shared
         manifest['sharedBackendFileCount'] = len(shared)

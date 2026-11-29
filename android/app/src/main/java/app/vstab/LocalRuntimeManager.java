@@ -69,6 +69,10 @@ final class LocalRuntimeManager {
     private volatile LinuxControlServer controls;
     private volatile AndroidFileBroker files;
     private volatile AndroidFileBroker sharedStorageBroker;
+    private volatile AndroidFileBroker sharedStorageVerifiedBroker;
+    private final AtomicInteger sharedStorageGeneration = new AtomicInteger();
+    private final ThreadPoolExecutor sharedStorageWorker = new ThreadPoolExecutor(1, 1, 0, TimeUnit.MILLISECONDS,
+            new ArrayBlockingQueue<>(16), task -> { Thread thread = new Thread(task, "vstab Android storage"); thread.setDaemon(true); return thread; });
     private volatile JSONObject bootReport;
     private volatile String bootFailure;
     private volatile CountDownLatch bootReady;
@@ -86,7 +90,9 @@ final class LocalRuntimeManager {
     boolean isConfigured() { return !selection.provider().isEmpty(); }
     String selectedProvider() { return selection.provider(); }
     JSONObject androidStorageStatus() throws Exception {
-        return AndroidSharedStorage.status(context).put("mounted", files != null && sharedStorageBroker == files);
+        JSONObject result = AndroidSharedStorage.status(context);
+        boolean mounted = result.getBoolean("granted") && files != null && sharedStorageBroker == files && sharedStorageVerifiedBroker == files;
+        return result.put("mounted", mounted).put("ready", mounted);
     }
     void exportAndroidSharedStorage(Consumer<JSONObject> success, Consumer<Exception> failure) {
         updateAndroidSharedStorage(true, success, failure);
@@ -94,32 +100,100 @@ final class LocalRuntimeManager {
     void refreshAndroidStorage(Consumer<JSONObject> success, Consumer<Exception> failure) {
         updateAndroidSharedStorage(false, success, failure);
     }
+    void refreshAndroidSharedStorage() {
+        refreshAndroidStorage(ignored -> { }, ignored -> { });
+    }
     private void updateAndroidSharedStorage(boolean activate, Consumer<JSONObject> success, Consumer<Exception> failure) {
-        worker.execute(() -> {
-            try {
+        java.util.concurrent.atomic.AtomicBoolean completed = new java.util.concurrent.atomic.AtomicBoolean();
+        Runnable timeout = () -> {
+            if (completed.compareAndSet(false, true)) failure.accept(new TimeoutException("Android storage did not respond. Try connecting it again."));
+        };
+        main.postDelayed(timeout, 15000);
+        try {
+            sharedStorageWorker.execute(() -> {
+                if (completed.get()) return;
                 AndroidFileBroker broker = files;
-                if (!AndroidSharedStorage.isGranted(context)) {
-                    if (broker != null) broker.revoke(AndroidSharedStorage.ROOT_ID);
-                    sharedStorageBroker = null;
-                    if (activate) throw new SecurityException("Allow Android shared-storage access first.");
-                } else if (activate || AndroidSharedStorage.isEnabled(context)) {
-                    if (broker == null) throw new IllegalStateException("Open your local Linux workspace before connecting Android storage.");
-                    mountAndroidSharedStorage(broker);
-                    if (activate) AndroidSharedStorage.setEnabled(context, true);
+                boolean wasMounted = broker != null && sharedStorageBroker == broker;
+                try {
+                    if (!AndroidSharedStorage.isGranted(context)) {
+                        sharedStorageGeneration.incrementAndGet();
+                        if (broker != null) broker.revoke(AndroidSharedStorage.ROOT_ID);
+                        sharedStorageBroker = null; sharedStorageVerifiedBroker = null;
+                        if (activate) throw new SecurityException("Allow Android shared-storage access first.");
+                    } else if (activate || AndroidSharedStorage.isEnabled(context) && ready != null) {
+                        if (broker == null || ready == null) throw new IllegalStateException("Open your local Linux workspace before connecting Android storage.");
+                        mountAndroidSharedStorage(broker);
+                        if (sharedStorageVerifiedBroker != broker) {
+                            verifyAndroidSharedStorageGuest(completed);
+                            sharedStorageVerifiedBroker = broker;
+                        }
+                        if (completed.get() || broker != files) {
+                            if (!wasMounted) broker.revoke(AndroidSharedStorage.ROOT_ID);
+                            if (sharedStorageBroker == broker) sharedStorageBroker = null;
+                            if (sharedStorageVerifiedBroker == broker) sharedStorageVerifiedBroker = null;
+                            return;
+                        }
+                        if (activate) AndroidSharedStorage.setEnabled(context, true);
+                    }
+                    JSONObject result = androidStorageStatus();
+                    if (completed.compareAndSet(false, true)) {
+                        main.removeCallbacks(timeout); main.post(() -> success.accept(result));
+                    }
+                } catch (Exception error) {
+                    if (!wasMounted && broker != null) {
+                        broker.revoke(AndroidSharedStorage.ROOT_ID);
+                        if (sharedStorageBroker == broker) sharedStorageBroker = null;
+                        if (sharedStorageVerifiedBroker == broker) sharedStorageVerifiedBroker = null;
+                    }
+                    if (completed.compareAndSet(false, true)) {
+                        main.removeCallbacks(timeout); main.post(() -> failure.accept(error));
+                    }
                 }
-                JSONObject result = androidStorageStatus();
-                main.post(() -> success.accept(result));
-            } catch (Exception error) { main.post(() -> failure.accept(error)); }
-        });
+            });
+        } catch (RejectedExecutionException busy) {
+            if (completed.compareAndSet(false, true)) {
+                main.removeCallbacks(timeout); main.post(() -> failure.accept(new IOException("Android storage is busy. Try connecting it again.")));
+            }
+        }
     }
     private void mountAndroidSharedStorage(AndroidFileBroker broker) throws Exception {
         if (sharedStorageBroker == broker) return;
+        int mountGeneration = sharedStorageGeneration.incrementAndGet();
         broker.addRoot(AndroidSharedStorage.ROOT_ID, AndroidSharedStorage.MOUNT_PATH, false,
                 AndroidSharedStorage.open(context, () -> {
-                    sharedStorageBroker = null;
-                    broker.revoke(AndroidSharedStorage.ROOT_ID);
+                    if (mountGeneration == sharedStorageGeneration.get()) {
+                        sharedStorageBroker = null; sharedStorageVerifiedBroker = null;
+                    }
+                    Runnable revoke = () -> {
+                        if (mountGeneration == sharedStorageGeneration.get()) broker.revoke(AndroidSharedStorage.ROOT_ID);
+                    };
+                    // Never acquire the broker monitor inside a root operation.
+                    try { sharedStorageWorker.execute(revoke); }
+                    catch (RejectedExecutionException busy) { main.post(revoke); }
                 }));
         sharedStorageBroker = broker;
+    }
+    private void verifyAndroidSharedStorageGuest(java.util.concurrent.atomic.AtomicBoolean cancelled) throws Exception {
+        Session session = ssh;
+        if (ready == null || session == null || !session.isConnected())
+            throw new IOException("The local Linux workspace is not ready. Try connecting Android storage again.");
+        ChannelExec channel = (ChannelExec) session.openChannel("exec");
+        // Fixed trusted path, checked repeatedly so the ordinary FUSE root cache
+        // may refresh. No user input is interpolated into this command.
+        channel.setCommand("i=0; while [ \"$i\" -lt 25 ]; do test -d /mnt/android/shared && exit 0; i=$((i+1)); sleep 0.2; done; exit 1");
+        channel.setInputStream(null);
+        OutputStream discard = new OutputStream() { @Override public void write(int value) { } };
+        channel.setOutputStream(discard); channel.setErrStream(discard);
+        try {
+            channel.connect(1000);
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(6);
+            while (!channel.isClosed()) {
+                if (cancelled.get() || System.nanoTime() >= deadline) throw new IOException("Android storage did not become available in Linux. Try connecting it again.");
+                if (!AndroidSharedStorage.isGranted(context)) throw new SecurityException("Android shared-storage permission was removed.");
+                Thread.sleep(50);
+            }
+            if (channel.getExitStatus() != 0) throw new IOException("Android storage is not visible in Linux yet. Try connecting it again.");
+        } finally { channel.disconnect(); }
     }
     void exportAndroidFolder(String id, android.net.Uri source) {
         AndroidFileBroker broker = files;
@@ -253,10 +327,6 @@ final class LocalRuntimeManager {
             File sshHome = new File(context.getFilesDir(), "home/.ssh"); ensureDirectory(sshHome);
             Os.chmod(sshHome.getAbsolutePath(), 0700);
             files.addAppDirectory("ssh", "/mnt/android/app/ssh", sshHome, false);
-            if (AndroidSharedStorage.isEnabled(context) && AndroidSharedStorage.isGranted(context)) {
-                try { mountAndroidSharedStorage(files); }
-                catch (Exception unavailable) { sharedStorageBroker = null; }
-            }
             JSONObject fileConfiguration = files.manifest("10.0.2.2");
             bootReport = null; bootFailure = null; bootReady = new CountDownLatch(1);
             controls = new LinuxControlServer(context, controlToken, new LinuxControlServer.Handler() {
@@ -340,6 +410,9 @@ final class LocalRuntimeManager {
                     .put("extensionSpecificAdapters", 0).put("engineSubstitutions", 0);
             Files.write(new File(collection, "last-probe.json").toPath(), proof.toString().getBytes(StandardCharsets.UTF_8));
             check(operation); ready = completed; starting = false;
+            // Dynamic FUSE roots refresh independently. Optional storage cannot
+            // hold up normal Linux boot, including a stale or missing volume.
+            if (AndroidSharedStorage.isEnabled(context)) refreshAndroidSharedStorage();
             publish(operation, "Workspace ready");
             main.post(() -> { if (operation == generation.get()) for (Observer observer : observers) observer.onLocalRuntimeReady(completed); });
             for (android.content.UriPermission grant : context.getContentResolver().getPersistedUriPermissions()) {
@@ -561,7 +634,7 @@ final class LocalRuntimeManager {
             }
         }
         if (files != null) { files.close(); files = null; }
-        sharedStorageBroker = null;
+        sharedStorageBroker = null; sharedStorageVerifiedBroker = null; sharedStorageGeneration.incrementAndGet();
         if (controls != null) { controls.close(); controls = null; }
         activeEnvironmentId = null;
     }

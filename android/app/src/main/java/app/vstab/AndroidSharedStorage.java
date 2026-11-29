@@ -34,7 +34,7 @@ final class AndroidSharedStorage {
     }
     static JSONObject status(Context context) throws Exception {
         boolean granted = isGranted(context);
-        return new JSONObject().put("accessGranted", granted).put("enabled", isEnabled(context))
+        return new JSONObject().put("accessGranted", granted).put("granted", granted).put("enabled", isEnabled(context))
                 .put("root", granted ? sharedRoot().getAbsolutePath() : JSONObject.NULL)
                 .put("mountPath", MOUNT_PATH).put("downloadsPath", MOUNT_PATH + "/Download")
                 .put("permissionType", Build.VERSION.SDK_INT >= 30 ? "all-files" : "legacy-storage");

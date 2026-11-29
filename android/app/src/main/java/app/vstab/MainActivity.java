@@ -49,6 +49,7 @@ public class MainActivity extends Activity implements ConnectionController.Obser
     private static final int PICK_DOCUMENT = 56;
     private static final int TERMUX_PERMISSION = 57;
     private static final int NOTIFICATION_PERMISSION = 58;
+    private static final int ANDROID_STORAGE_PERMISSION = 59;
     private String windowId;
     private String localFolderPath;
     private String openedDocumentPath;
@@ -88,6 +89,7 @@ public class MainActivity extends Activity implements ConnectionController.Obser
     private ProgressBar progress;
     private Uri keyUri;
     private WebView web;
+    private final java.util.Set<Integer> zoomKeysDown = new java.util.HashSet<>();
     private ConnectionController.Ready active;
     private BundledWorkbench bundled;
     private BundledWorkbench localBundle;
@@ -105,6 +107,7 @@ public class MainActivity extends Activity implements ConnectionController.Obser
     private String formHostId;
     private android.os.FileObserver configObserver;
     private PendingSshPrompt pendingSshPrompt;
+    private PendingAndroidStorage pendingAndroidStorage;
     private SavedHostStore.Host passwordFallbackHost;
     private String passwordFallbackFolder;
     private boolean passwordFallbackAllowed;
@@ -114,6 +117,15 @@ public class MainActivity extends Activity implements ConnectionController.Obser
         WebView source;
         Consumer<JSONObject> callback;
         Runnable timeout;
+    }
+
+    private static final class PendingAndroidStorage {
+        WebView source;
+        Consumer<JSONObject> success;
+        Consumer<NativeSshBridge.Failure> failure;
+        AlertDialog dialog;
+        Runnable timeout;
+        boolean waitingForSettings, leftForSettings, connecting;
     }
 
     @Override public void onCreate(Bundle state) {
@@ -155,14 +167,14 @@ public class MainActivity extends Activity implements ConnectionController.Obser
                 view.setPadding(insets.getSystemWindowInsetLeft(), insets.getSystemWindowInsetTop(),
                         insets.getSystemWindowInsetRight(), insets.getSystemWindowInsetBottom());
             }
-            return insets;
+            return remainingWorkbenchInsets(insets);
         });
         if (android.os.Build.VERSION.SDK_INT >= 30) {
             root.setWindowInsetsAnimationCallback(new android.view.WindowInsetsAnimation.Callback(
                     android.view.WindowInsetsAnimation.Callback.DISPATCH_MODE_CONTINUE_ON_SUBTREE) {
                 @Override public WindowInsets onProgress(WindowInsets insets,
                         java.util.List<android.view.WindowInsetsAnimation> animations) {
-                    return insets;
+                    return remainingWorkbenchInsets(insets);
                 }
                 @Override public void onEnd(android.view.WindowInsetsAnimation animation) {
                     root.requestApplyInsets();
@@ -202,28 +214,56 @@ public class MainActivity extends Activity implements ConnectionController.Obser
         if (sharedSessionId != null) documents.restore(sharedSessionId, documentListener(null, null, false));
     }
 
+    private static WindowInsets remainingWorkbenchInsets(WindowInsets insets) {
+        // The root already reserves space for system bars and the keyboard.
+        // Forward zeroes so WebView cannot apply that space a second time,
+        // while still receiving updates when the keyboard or system bars hide.
+        WindowInsets.Builder remaining = new WindowInsets.Builder(insets);
+        if (android.os.Build.VERSION.SDK_INT >= 30) {
+            remaining.setInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout()
+                    | WindowInsets.Type.ime(), android.graphics.Insets.NONE);
+        } else {
+            remaining.setSystemWindowInsets(android.graphics.Insets.NONE)
+                    .setStableInsets(android.graphics.Insets.NONE).setDisplayCutout(null);
+        }
+        return remaining.build();
+    }
+
     private void useLightSystemBarIcons() {
         if (android.os.Build.VERSION.SDK_INT >= 30) {
             android.view.WindowInsetsController controller = getWindow().getInsetsController();
-            if (controller != null) controller.setSystemBarsAppearance(0,
-                    android.view.WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
-                            | android.view.WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS);
+            if (controller != null) {
+                controller.setSystemBarsAppearance(0,
+                        android.view.WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+                                | android.view.WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS);
+                // Keep the status bars visible; reclaim only Android's bottom
+                // navigation strip. An edge swipe still reveals system navigation.
+                controller.setSystemBarsBehavior(android.view.WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+                controller.hide(WindowInsets.Type.navigationBars());
+            }
         } else {
             View decor = getWindow().getDecorView();
             decor.setSystemUiVisibility(decor.getSystemUiVisibility()
-                    & ~(View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR));
+                    & ~(View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR)
+                    | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                    | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY);
         }
     }
 
     @Override public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
+        if (!hasFocus) zoomKeysDown.clear();
         if (hasFocus && root != null) {
             useLightSystemBarIcons();
             root.post(this::useLightSystemBarIcons);
+            if (web != null && active != null && !formOpen
+                    && NativeSshBridge.matchesOrigin(web.getUrl(), active.origin))
+                WorkbenchZoom.apply(web, WorkbenchZoom.load(this));
         }
     }
 
     private void showConnect() {
+        cancelAndroidStorageRequest();
         clearRuntimeProgressViews();
         cancelSshPrompt();
         if (fileTransfers != null && web != null) fileTransfers.invalidate(web);
@@ -448,6 +488,7 @@ public class MainActivity extends Activity implements ConnectionController.Obser
         web.setFocusable(true); web.setFocusableInTouchMode(true);
         WebSettings settings = web.getSettings();
         settings.setJavaScriptEnabled(true);
+        settings.setUseWideViewPort(true);
         settings.setDomStorageEnabled(true);
         settings.setAllowFileAccess(false);
         settings.setAllowContentAccess(false);
@@ -499,6 +540,7 @@ public class MainActivity extends Activity implements ConnectionController.Obser
                         || !active.origin.equals(origin) || !NativeSshBridge.matchesOrigin(url, origin)) return;
                 String path = Uri.parse(url).getPath();
                 if (path != null && !path.isEmpty() && !path.equals("/") && !path.equals("/index.html")) return;
+                WorkbenchZoom.apply(view, WorkbenchZoom.load(MainActivity.this));
                 NativeSshBridge bridge = sshBridges.get(view);
                 if (bridge == null) {
                     bridge = new NativeSshBridge((method, params, success, failure) -> handleSshRequest(view, method, params, success, failure));
@@ -738,6 +780,9 @@ public class MainActivity extends Activity implements ConnectionController.Obser
     }
     @Override public void onRequestPermissionsResult(int request, String[] permissions, int[] results) {
         super.onRequestPermissionsResult(request, permissions, results);
+        if (request == ANDROID_STORAGE_PERMISSION) {
+            completeAndroidStoragePermission(pendingAndroidStorage); return;
+        }
         if (request == NOTIFICATION_PERMISSION) { openLocalWorkspace(); return; }
         if (request == TERMUX_PERMISSION && termuxSetupPending) {
             termuxSetupPending = false;
@@ -912,6 +957,34 @@ public class MainActivity extends Activity implements ConnectionController.Obser
         root.postDelayed(runtimeTicker, 1000);
     }
 
+    @Override public boolean dispatchKeyEvent(KeyEvent event) {
+        if (handleZoomKey(event)) return true;
+        return super.dispatchKeyEvent(event);
+    }
+
+    @Override public boolean dispatchKeyShortcutEvent(KeyEvent event) {
+        if (handleZoomKey(event)) return true;
+        return super.dispatchKeyShortcutEvent(event);
+    }
+
+    private boolean handleZoomKey(KeyEvent event) {
+        int key = event.getKeyCode();
+        if (event.getAction() == KeyEvent.ACTION_UP && zoomKeysDown.remove(key)) return true;
+        if (event.getAction() == KeyEvent.ACTION_DOWN && !event.isCanceled()
+                && web != null && active != null && !formOpen && web.isShown() && web.hasFocus()
+                && NativeSshBridge.matchesOrigin(web.getUrl(), active.origin)) {
+            int action = WorkbenchZoom.shortcut(key, event.getMetaState());
+            if (action != WorkbenchZoom.NONE) {
+                zoomKeysDown.add(key);
+                int level = WorkbenchZoom.nextLevel(WorkbenchZoom.load(this), action);
+                WorkbenchZoom.save(this, level);
+                WorkbenchZoom.apply(web, level);
+                return true;
+            }
+        }
+        return false;
+    }
+
     private void shortcut(int key, int modifiers) {
         if (web == null) return;
         web.requestFocus();
@@ -938,6 +1011,7 @@ public class MainActivity extends Activity implements ConnectionController.Obser
                 android.view.ViewTreeObserver observer = restored.getViewTreeObserver();
                 if (observer.isAlive()) observer.removeOnGlobalLayoutListener(this);
                 if (web != restored || !restored.isAttachedToWindow() || !restored.isShown()) return;
+                WorkbenchZoom.apply(restored, WorkbenchZoom.load(MainActivity.this));
                 restored.requestFocus(View.FOCUS_DOWN);
                 restored.requestApplyInsets();
                 notifyWorkbenchViewport(restored);
@@ -964,6 +1038,9 @@ public class MainActivity extends Activity implements ConnectionController.Obser
 
     @Override protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
+        if (request == ANDROID_STORAGE_PERMISSION) {
+            completeAndroidStoragePermission(pendingAndroidStorage); return;
+        }
         if (fileTransfers != null && fileTransfers.onActivityResult(request, result, data)) return;
         if (request == PICK_SHARED_FOLDER || request == PICK_DOCUMENT) {
             Consumer<JSONObject> success = approvedDocumentSuccess;
@@ -1085,6 +1162,25 @@ public class MainActivity extends Activity implements ConnectionController.Obser
     private void handleSshRequest(WebView source, String method, JSONObject params,
                                   Consumer<JSONObject> success, Consumer<NativeSshBridge.Failure> failure) {
         try {
+            if (method.equals("window.zoom")) {
+                if (source != web || active == null || formOpen || !source.isShown()
+                        || !NativeSshBridge.matchesOrigin(source.getUrl(), active.origin)) {
+                    failure.accept(new NativeSshBridge.Failure("Unavailable", "Open a workspace before changing zoom.")); return;
+                }
+                String value = params.optString("action");
+                int action = value.equals("in") ? WorkbenchZoom.IN : value.equals("out") ? WorkbenchZoom.OUT
+                        : value.equals("reset") ? WorkbenchZoom.RESET : WorkbenchZoom.NONE;
+                if (action == WorkbenchZoom.NONE) {
+                    failure.accept(new NativeSshBridge.Failure("NoPermissions", "Unknown zoom action.")); return;
+                }
+                int level = WorkbenchZoom.nextLevel(WorkbenchZoom.load(this), action);
+                WorkbenchZoom.save(this, level);
+                WorkbenchZoom.apply(source, level);
+                success.accept(new JSONObject().put("level", level)); return;
+            }
+            if (method.equals("files.connectAndroidStorage")) {
+                requestAndroidStorage(source, success, failure); return;
+            }
             if (method.startsWith("files.")) { fileTransfers.request(source, method, params, success, failure); return; }
             if (method.equals("documents.getState")) { success.accept(documentState()); return; }
             if (method.startsWith("tunnels.")) {
@@ -1357,6 +1453,7 @@ public class MainActivity extends Activity implements ConnectionController.Obser
     }
 
     private void destroyWorkbench(WebView target) {
+        if (pendingAndroidStorage != null && pendingAndroidStorage.source == target) cancelAndroidStorageRequest();
         AuthCallbackServer callbacks = authCallbacks.remove(target);
         if (callbacks != null) callbacks.close();
         if (fileTransfers != null) fileTransfers.invalidate(target);
@@ -1542,6 +1639,7 @@ public class MainActivity extends Activity implements ConnectionController.Obser
     }
 
     @Override protected void onDestroy() {
+        cancelAndroidStorageRequest();
         clearRuntimeProgressViews();
         cancelSshPrompt();
         if (fileTransfers != null) fileTransfers.close();
@@ -1568,8 +1666,97 @@ public class MainActivity extends Activity implements ConnectionController.Obser
     }
 
     @Override protected void onPause() {
+        if (pendingAndroidStorage != null && pendingAndroidStorage.waitingForSettings)
+            pendingAndroidStorage.leftForSettings = true;
         cancelSshPrompt();
         super.onPause();
+    }
+
+    @Override protected void onResume() {
+        super.onResume();
+        if (runtime != null) runtime.refreshAndroidStorage(ignored -> { }, ignored -> { });
+        PendingAndroidStorage pending = pendingAndroidStorage;
+        if (pending != null && pending.waitingForSettings && pending.leftForSettings)
+            completeAndroidStoragePermission(pending);
+    }
+
+    private void requestAndroidStorage(WebView source, Consumer<JSONObject> success,
+                                       Consumer<NativeSshBridge.Failure> failure) {
+        if (source != web || active == null || !active.localRuntime || formOpen || !source.isShown()
+                || !hasWindowFocus() || !NativeSshBridge.matchesOrigin(source.getUrl(), active.origin)) {
+            failure.accept(new NativeSshBridge.Failure("NoPermissions", "Connect Android storage from your local Linux workspace.")); return;
+        }
+        if (pendingAndroidStorage != null) {
+            failure.accept(new NativeSshBridge.Failure("Unavailable", "Finish the current Android storage request first.")); return;
+        }
+        PendingAndroidStorage pending = new PendingAndroidStorage();
+        pending.source = source; pending.success = success; pending.failure = failure;
+        pending.timeout = () -> finishAndroidStorage(pending, null, new NativeSshBridge.Failure("Unavailable",
+                "The Android storage request timed out. Choose Connect Android storage again when you are ready."));
+        pendingAndroidStorage = pending;
+        root.postDelayed(pending.timeout, 60000);
+        if (AndroidSharedStorage.isGranted(this)) { completeAndroidStoragePermission(pending); return; }
+        pending.dialog = new AlertDialog.Builder(this).setTitle("Connect Android storage")
+                .setMessage("Allow access to Android's shared files, including Downloads and Documents, from your local Linux workspace. "
+                        + "Other apps' private data stays protected. Android will ask you to enable file access on the next screen. "
+                        + "You can cancel and keep using your existing workspace.")
+                .setNegativeButton("Not now", (dialog, which) -> cancelAndroidStorageRequest())
+                .setPositiveButton("Continue", (dialog, which) -> openAndroidStoragePermission(pending))
+                .create();
+        pending.dialog.setOnCancelListener(dialog -> cancelAndroidStorageRequest());
+        pending.dialog.show();
+    }
+
+    private void openAndroidStoragePermission(PendingAndroidStorage pending) {
+        if (pendingAndroidStorage != pending) return;
+        try {
+            if (android.os.Build.VERSION.SDK_INT >= 30) {
+                pending.waitingForSettings = true;
+                Intent request = new Intent(android.provider.Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                        Uri.parse("package:" + getPackageName()));
+                try { startActivityForResult(request, ANDROID_STORAGE_PERMISSION); }
+                catch (ActivityNotFoundException noAppPage) {
+                    startActivityForResult(new Intent(android.provider.Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION), ANDROID_STORAGE_PERMISSION);
+                }
+            } else {
+                requestPermissions(new String[]{android.Manifest.permission.READ_EXTERNAL_STORAGE,
+                        android.Manifest.permission.WRITE_EXTERNAL_STORAGE}, ANDROID_STORAGE_PERMISSION);
+            }
+        } catch (RuntimeException unavailable) {
+            finishAndroidStorage(pending, null, new NativeSshBridge.Failure("Unavailable",
+                    "Android could not open its storage permission screen. Your existing workspace is still available."));
+        }
+    }
+
+    private void completeAndroidStoragePermission(PendingAndroidStorage pending) {
+        if (pending == null || pendingAndroidStorage != pending || pending.connecting) return;
+        pending.waitingForSettings = false;
+        if (!AndroidSharedStorage.isGranted(this)) {
+            finishAndroidStorage(pending, null, new NativeSshBridge.Failure("NoPermissions",
+                    "Android storage was not connected because file access was not granted. Your existing workspace is still available.")); return;
+        }
+        if (pending.source != web || active == null || !active.localRuntime || formOpen || !pending.source.isShown()
+                || !NativeSshBridge.matchesOrigin(pending.source.getUrl(), active.origin)) {
+            cancelAndroidStorageRequest(); return;
+        }
+        pending.connecting = true;
+        runtime.exportAndroidSharedStorage(result -> finishAndroidStorage(pending, result, null),
+                error -> finishAndroidStorage(pending, null, new NativeSshBridge.Failure("Unavailable",
+                        error.getMessage() == null ? "Android storage could not be connected. Try again." : error.getMessage())));
+    }
+
+    private void finishAndroidStorage(PendingAndroidStorage pending, JSONObject result, NativeSshBridge.Failure failure) {
+        if (pendingAndroidStorage != pending) return;
+        pendingAndroidStorage = null;
+        root.removeCallbacks(pending.timeout);
+        if (pending.dialog != null && pending.dialog.isShowing()) pending.dialog.dismiss();
+        if (failure == null) pending.success.accept(result); else pending.failure.accept(failure);
+    }
+
+    private void cancelAndroidStorageRequest() {
+        PendingAndroidStorage pending = pendingAndroidStorage;
+        if (pending != null) finishAndroidStorage(pending, null,
+                new NativeSshBridge.Failure("Cancelled", "Android storage connection was cancelled."));
     }
 
     private TextView label(String value) {

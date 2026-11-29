@@ -50,3 +50,9 @@ npm test --prefix workbench/local
 ```
 
 The legacy published-core path applies `patch-workbench.py` through `scripts/package-workbench.py`, with pinned input hashes. The paired source-built core uses its source-native embedder hooks instead of applying that minified patch.
+
+Both packaging paths then apply `patch-zoom-menu.py` to register Android's
+**View → Appearance** zoom actions in the real workbench menu. Each bundle's
+`zoomMenuPatch` records the hook source, input and output hashes; the underlying
+source-core provenance remains the build input. Run its checks with
+`python3 workbench/local/test-zoom-menu.py`.

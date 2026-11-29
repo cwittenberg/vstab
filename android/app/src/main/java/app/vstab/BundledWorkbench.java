@@ -90,7 +90,8 @@ final class BundledWorkbench {
         if (path == null) return null;
         try {
             if (path.equals("/") || path.equals("/index.html")) {
-                return response("text/html", new ByteArrayInputStream(startup), false);
+                return response("text/html", new ByteArrayInputStream(
+                        WorkbenchZoom.startup(startup, WorkbenchZoom.load(context))), false);
             }
             if (path.startsWith(staticPrefix)) {
                 String relative = path.substring(staticPrefix.length());

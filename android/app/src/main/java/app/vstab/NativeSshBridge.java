@@ -34,10 +34,11 @@ final class NativeSshBridge {
     private static final Set<String> METHODS = new HashSet<>(Arrays.asList(
             "ssh.getState", "ssh.readConfig", "ssh.writeConfig", "ssh.addHost", "ssh.removeHost",
             "ssh.connect", "ssh.disconnect", "ssh.reconnect", "ssh.recordWorkspace",
-            "ssh.importKey", "ssh.respondPrompt", "workspace.local", "app.about", "window.new",
+            "ssh.importKey", "ssh.respondPrompt", "workspace.local", "app.about", "window.new", "window.zoom",
             "tunnels.forward", "tunnels.close", "tunnels.list",
             "documents.getState", "documents.pickFolder", "documents.pickFile", "documents.openApproved", "documents.sync", "documents.resolve",
-            "files.clipboard", "files.read", "files.release", "files.downloadBegin", "files.downloadWrite", "files.downloadFinish", "files.abort"));
+            "files.clipboard", "files.read", "files.release", "files.downloadBegin", "files.downloadWrite", "files.downloadFinish", "files.abort",
+            "files.connectAndroidStorage"));
     private final android.os.Handler main = new android.os.Handler(Looper.getMainLooper());
     private final Handler handler;
     private final Map<Long, Runnable> pending = new HashMap<>();
