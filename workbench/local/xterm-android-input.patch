@@ -1,0 +1,97 @@
+--- a/src/browser/input/CompositionHelper.ts
++++ b/src/browser/input/CompositionHelper.ts
+@@ -51,6 +51,7 @@
+    * The pending textarea change timer, if any.
+    */
+   private _textareaChangeTimer?: number;
++  private __vstabAndroidInput?: string;
+ 
+   constructor(
+     private readonly _textarea: HTMLTextAreaElement,
+@@ -71,6 +72,7 @@
+    * Handles the compositionstart event, activating the composition view.
+    */
+   public compositionstart(): void {
++    this.__vstabAndroidInput = undefined;
+     this._isComposing = true;
+     // It's important to use the selection here instead of textarea length to avoid conflicts with
+     // screen reader mode
+@@ -113,6 +115,7 @@
+    * @returns Whether the Terminal should continue processing the keydown event.
+    */
+   public keydown(ev: KeyboardEvent): boolean {
++    this.__vstabAndroidInput = undefined;
+     if (this._isComposing || this._isSendingComposition) {
+       if (ev.keyCode === 20 || ev.keyCode === 229) {
+         // 20 is CapsLock, 229 is Enter
+@@ -209,7 +212,36 @@
+    * character" (229) is triggered, in order to allow non-composition text to be entered when an
+    * IME is active.
+    */
++  public dispose(): void {
++    this.__vstabAndroidInput = undefined;
++  }
++
++  /** Consume Android commits after WebView has updated the textarea. */
++  public handleInput(event: InputEvent): boolean {
++    const before = this.__vstabAndroidInput;
++    this.__vstabAndroidInput = undefined;
++    if (before === undefined || this._isComposing || event.isComposing ||
++        !['insertText', 'insertReplacementText', 'deleteContentBackward', 'deleteContentForward'].includes(event.inputType)) {
++      return false;
++    }
++    const after = this._textarea.value;
++    const diff = after.replace(before, '');
++    this._dataAlreadySent = diff;
++    if (after.length > before.length) {
++      this._coreService.triggerDataEvent(diff, true);
++    } else if (after.length < before.length) {
++      this._coreService.triggerDataEvent(`${C0.DEL}`, true);
++    } else if (after !== before) {
++      this._coreService.triggerDataEvent(after, true);
++    }
++    return true;
++  }
++
+   private _handleAnyTextareaChanges(): void {
++    if (/Android/i.test(this._textarea.ownerDocument.defaultView?.navigator.userAgent || '')) {
++      this.__vstabAndroidInput = this._textarea.value;
++      return;
++    }
+     if (this._textareaChangeTimer) {
+       return;
+     }
+--- a/src/browser/CoreBrowserTerminal.ts
++++ b/src/browser/CoreBrowserTerminal.ts
+@@ -551,7 +551,7 @@
+ 
+     this._compositionView = this._document.createElement('div');
+     this._compositionView.classList.add('composition-view');
+-    this._compositionHelper = this._instantiationService.createInstance(CompositionHelper, this.textarea, this._compositionView);
++    this._compositionHelper = this._register(this._instantiationService.createInstance(CompositionHelper, this.textarea, this._compositionView));
+     this._helperContainer.appendChild(this._compositionView);
+ 
+     this._mouseCoordsService = this._instantiationService.createInstance(MouseCoordsService);
+@@ -1027,6 +1027,9 @@
+    * @param ev The input event to be handled.
+    */
+   protected _inputEvent(ev: InputEvent): boolean {
++    if (this._compositionHelper!.handleInput(ev)) {
++      return true;
++    }
+     // Only support emoji IMEs when screen reader mode is disabled as the event must bubble up to
+     // support reading out character input which can doubling up input characters
+     // Based on these event traces: https://github.com/xtermjs/xterm.js/issues/3679
+--- a/src/browser/Types.ts
++++ b/src/browser/Types.ts
+@@ -37,8 +37,9 @@
+ 
+ export type LineData = CharData[];
+ 
+-export interface ICompositionHelper {
++export interface ICompositionHelper extends IDisposable {
+   readonly isComposing: boolean;
++  handleInput(event: InputEvent): boolean;
+   compositionstart(): void;
+   compositionupdate(ev: CompositionEvent): void;
+   compositionend(): void;

@@ -22,7 +22,8 @@ class NativeClient {
     const id = ++this.sequence;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => { this.pending.delete(id);
-        reject(Object.assign(new Error('The native Android controller did not respond.'), {code: 'Unavailable'})); }, 120000);
+        reject(Object.assign(new Error('The native Android controller did not respond.'), {code: 'Unavailable'})); },
+          method === 'ssh.showAddHost' ? 30 * 60 * 1000 : 120000);
       this.pending.set(id, {resolve, reject, timer});
       try { this.protocol.postMessage({v: 1, id, method, params}); }
       catch (error) { clearTimeout(timer); this.pending.delete(id); reject(error); }

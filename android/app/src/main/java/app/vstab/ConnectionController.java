@@ -47,6 +47,8 @@ final class ConnectionController {
         void onStatus(String status, boolean busy);
         void onHostKey(String host, String algorithm, String fingerprint, Consumer<Boolean> answer);
         void onReady(Ready ready);
+        /** The same workspace origin was restored; keep the existing editor and its unsaved buffers. */
+        default void onRecovered(Ready ready) { }
         void onFailure(String message);
         default void onConnectionPhase(String phase, String message) { }
     }
@@ -92,14 +94,23 @@ final class ConnectionController {
     private final Context context;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
+    private final ExecutorService recoveryWorker = Executors.newSingleThreadExecutor();
+    private final AtomicBoolean resumeQueued = new AtomicBoolean();
+    private final AtomicBoolean reconnectRequested = new AtomicBoolean();
     private final AtomicInteger generation = new AtomicInteger();
     private final Object connectionLock = new Object();
     private volatile Observer observer;
     private volatile Session session;
+    private volatile SshTransport transport;
+    private CountDownLatch transportCleanup = new CountDownLatch(0);
     private volatile SshPortForwards portForwards;
+    private volatile SshPortForwards recoveryForwards;
     private volatile ChannelExec bootstrap;
     private volatile boolean busy;
     private volatile Ready ready;
+    private volatile Ready recoveryReady;
+    private volatile Profile recoveryProfile;
+    private volatile String profileConfigRevision = "";
     private volatile CountDownLatch hostDecision;
     private final List<String> logs = new ArrayList<>();
 
@@ -119,110 +130,184 @@ final class ConnectionController {
 
     void observe(Observer observer) { this.observer = observer; }
     void unobserve(Observer observer) { if (this.observer == observer) this.observer = null; }
-    void close() { disconnect(); worker.shutdownNow(); }
+    void close() { disconnect(); worker.shutdownNow(); recoveryWorker.shutdownNow(); }
     String loopbackHost() { return loopbackHost; }
     boolean isBusy() { return busy; }
     Ready current() { return ready; }
+    String configurationRevision() {
+        synchronized (connectionLock) { return recoveryProfile == null ? "" : profileConfigRevision; }
+    }
     String logText() { synchronized (logs) { return String.join("\n", logs); } }
 
     void connect(Profile profile) {
+        connect(profile, "");
+    }
+
+    void connect(Profile profile, String configurationRevision) {
         disconnect();
-        int operation = generation.incrementAndGet();
-        busy = true;
+        final int operation;
+        synchronized (connectionLock) {
+            operation = generation.incrementAndGet();
+            profileConfigRevision = configurationRevision == null ? "" : configurationRevision;
+            busy = true;
+        }
         synchronized (logs) { logs.clear(); }
         phase(operation, "connecting", "Connecting to " + profile.host + ":" + profile.port);
-        worker.execute(() -> {
-            Session opened = null;
+        worker.execute(() -> connectOnWorker(profile, operation, null, null));
+    }
+
+    /** Verify the native tunnel after Android resumes, independently of VS Code's socket retries. */
+    void resume() {
+        final Profile profile;
+        final Ready previous;
+        final int observed;
+        synchronized (connectionLock) {
+            if (recoveryProfile == null || recoveryReady == null || busy || !resumeQueued.compareAndSet(false, true)) return;
+            profile = recoveryProfile; previous = recoveryReady; observed = generation.get();
+        }
+        recoveryWorker.execute(() -> {
             try {
-                JSch jsch = new JSch();
-                jsch.setHostKeyRepository(new CheckedHosts(profile, operation));
-                if (profile.key != null) {
-                    byte[] key;
-                    try (InputStream stream = context.getContentResolver().openInputStream(profile.key)) {
-                        if (stream == null) throw new IllegalArgumentException("The selected key file cannot be opened. Select it again.");
-                        key = readBounded(stream, 1024 * 1024);
-                    }
-                    byte[] passphrase = profile.passphrase.isEmpty() ? null : profile.passphrase.getBytes(StandardCharsets.UTF_8);
-                    try { jsch.addIdentity("vstab-selected-key", key, null, passphrase); }
-                    finally { Arrays.fill(key, (byte) 0); if (passphrase != null) Arrays.fill(passphrase, (byte) 0); }
-                }
-                opened = jsch.getSession(profile.user, profile.host, profile.port);
-                opened.setConfig("StrictHostKeyChecking", "yes");
-                opened.setConfig("PreferredAuthentications", profile.key == null ? "password" : "publickey");
-                if (profile.key == null) opened.setPassword(profile.password);
-                opened.setServerAliveInterval(15000);
-                opened.setServerAliveCountMax(3);
+                Session opened = session;
+                if (observed != generation.get()) return;
+                boolean forced = reconnectRequested.getAndSet(false);
+                if (!forced && opened != null && opened.isConnected() && SshRecoveryProbe.healthy(previous.origin)
+                        && !reconnectRequested.getAndSet(false)) return;
+                final int operation;
                 synchronized (connectionLock) {
-                    checkCurrent(operation);
-                    session = opened;
+                    if (observed != generation.get() || busy || recoveryReady != previous) return;
+                    operation = generation.incrementAndGet();
+                    reconnectRequested.set(false);
+                    busy = true; ready = null;
                 }
-                opened.connect(60000);
-                checkCurrent(operation);
-                phase(operation, "preparing", "SSH authenticated. Preparing remote workspace…");
-                JSONObject result = prepareServer(opened, operation);
-                int remotePort = result.getInt("port");
-                if (remotePort < 1 || remotePort > 65535 || result.optInt("protocol") != 1) {
-                    throw new IllegalStateException("The remote server returned an unsupported connection protocol.");
-                }
-                String serverPassword = result.getString("password");
-                if (serverPassword.length() < 16) throw new IllegalStateException("The remote server did not provide secure authentication.");
-                String remoteHome = result.optString("home", result.getString("workspace"));
-                String folder = profile.folder.isEmpty() ? "" : resolveFolder(profile.folder, remoteHome, result.getString("workspace"));
-                update(operation, "Opening encrypted workbench tunnel…");
-                int localPort = openWorkspaceForward(opened, profile, remotePort, operation);
-                String origin = "http://" + loopbackHost + ":" + localPort;
-                List<String> cookies = login(origin, serverPassword);
-                checkCurrent(operation);
-                Ready completed = new Ready(origin, folder.isEmpty() ? origin + "/" : origin + "/?folder=" + encode(folder), profile,
-                        result.optString("codeVersion", result.optString("serverVersion")),
-                        result.getString("serverVersion"), remoteHome, folder, remotePort, cookies);
-                final Session connected = opened;
-                SshPortForwards forwards = new SshPortForwards(SshPortForwards.localHostFor(loopbackHost), new SshPortForwards.Transport() {
-                    @Override public boolean isConnected() { return connected.isConnected(); }
-                    @Override public int open(String localHost, int localPort, String remoteHost, int remotePort) throws Exception {
-                        return connected.setPortForwardingL(localHost, localPort, remoteHost, remotePort);
-                    }
-                    @Override public void close(String localHost, int localPort) throws Exception {
-                        connected.delPortForwardingL(localHost, localPort);
-                    }
-                });
-                synchronized (connectionLock) {
-                    checkCurrent(operation);
-                    portForwards = forwards;
-                    ready = completed;
-                    busy = false;
-                }
-                phase(operation, "connected", "Connected over SSH · Code " + completed.version);
-                main.post(() -> { if (operation == generation.get() && observer != null) observer.onReady(completed); });
-                monitor(opened, operation);
-            } catch (Exception error) {
-                if (opened != null) opened.disconnect();
-                synchronized (connectionLock) {
-                    if (operation != generation.get()) return;
-                    SshPortForwards forwards = portForwards;
-                    portForwards = null;
-                    if (forwards != null) forwards.invalidate();
-                    busy = false; ready = null;
-                }
-                String reason = friendlyError(error);
-                phase(operation, "error", reason);
-                main.post(() -> { if (operation == generation.get() && observer != null) observer.onFailure(reason); });
-            }
+                CountDownLatch retired = retireTransport(operation);
+                phase(operation, "reconnecting", "Restoring the SSH workspace…");
+                worker.execute(() -> connectOnWorker(profile, operation, previous, retired));
+            } finally { resumeQueued.set(false); }
         });
+    }
+
+    /** A user retry repairs this same editor instead of replacing its unsaved document models. */
+    void reconnect() {
+        if (recoveryProfile == null || recoveryReady == null || busy) return;
+        reconnectRequested.set(true);
+        resume();
+    }
+
+    private void connectOnWorker(Profile profile, int operation, Ready previous, CountDownLatch retired) {
+        Session opened = null;
+        SshTransport openedTransport = new SshTransport(60000);
+        try {
+            checkCurrent(operation);
+            if (retired != null && !retired.await(5, TimeUnit.SECONDS))
+                throw new java.io.IOException("The previous SSH tunnel is still closing. Retry the connection shortly.");
+            checkCurrent(operation);
+            JSch jsch = new JSch();
+            jsch.setHostKeyRepository(new CheckedHosts(profile, operation));
+            if (profile.key != null) {
+                byte[] key;
+                try (InputStream stream = context.getContentResolver().openInputStream(profile.key)) {
+                    if (stream == null) throw new IllegalArgumentException("The selected key file cannot be opened. Select it again.");
+                    key = readBounded(stream, 1024 * 1024);
+                }
+                byte[] passphrase = profile.passphrase.isEmpty() ? null : profile.passphrase.getBytes(StandardCharsets.UTF_8);
+                try { jsch.addIdentity("vstab-selected-key", key, null, passphrase); }
+                finally { Arrays.fill(key, (byte) 0); if (passphrase != null) Arrays.fill(passphrase, (byte) 0); }
+            }
+            opened = jsch.getSession(profile.user, profile.host, profile.port);
+            opened.setSocketFactory(openedTransport);
+            opened.setConfig("StrictHostKeyChecking", "yes");
+            opened.setConfig("PreferredAuthentications", profile.key == null ? "password" : "publickey");
+            if (profile.key == null) opened.setPassword(profile.password);
+            opened.setServerAliveInterval(15000);
+            opened.setServerAliveCountMax(3);
+            synchronized (connectionLock) {
+                checkCurrent(operation);
+                session = opened;
+                transport = openedTransport;
+            }
+            opened.connect(60000);
+            checkCurrent(operation);
+            phase(operation, "preparing", "SSH authenticated. Preparing remote workspace…");
+            JSONObject result = prepareServer(opened, operation);
+            int remotePort = result.getInt("port");
+            if (remotePort < 1 || remotePort > 65535 || result.optInt("protocol") != 1) {
+                throw new IllegalStateException("The remote server returned an unsupported connection protocol.");
+            }
+            String serverPassword = result.getString("password");
+            if (serverPassword.length() < 16) throw new IllegalStateException("The remote server did not provide secure authentication.");
+            String remoteHome = result.optString("home", result.getString("workspace"));
+            String folder = profile.folder.isEmpty() ? "" : resolveFolder(profile.folder, remoteHome, result.getString("workspace"));
+            update(operation, "Opening encrypted workbench tunnel…");
+            int localPort = previous == null ? openWorkspaceForward(opened, profile, remotePort, operation)
+                    : opened.setPortForwardingL(loopbackHost, Uri.parse(previous.origin).getPort(), "127.0.0.1", remotePort);
+            String origin = "http://" + loopbackHost + ":" + localPort;
+            List<String> cookies = login(origin, serverPassword);
+            checkCurrent(operation);
+            Ready completed = new Ready(origin, folder.isEmpty() ? origin + "/" : origin + "/?folder=" + encode(folder), profile,
+                    result.optString("codeVersion", result.optString("serverVersion")),
+                    result.getString("serverVersion"), remoteHome, folder, remotePort, cookies);
+            final Session connected = opened;
+            SshPortForwards.Transport forwardingTransport = new SshPortForwards.Transport() {
+                @Override public boolean isConnected() { return connected.isConnected(); }
+                @Override public int open(String localHost, int localPort, String remoteHost, int remotePort) throws Exception {
+                    return connected.setPortForwardingL(localHost, localPort, remoteHost, remotePort);
+                }
+                @Override public void close(String localHost, int localPort) throws Exception {
+                    connected.delPortForwardingL(localHost, localPort);
+                }
+            };
+            SshPortForwards forwards = previous == null ? null : recoveryForwards;
+            if (forwards == null) forwards = new SshPortForwards(SshPortForwards.localHostFor(loopbackHost), forwardingTransport);
+            else forwards.rebind(forwardingTransport);
+            synchronized (connectionLock) {
+                checkCurrent(operation);
+                portForwards = forwards;
+                recoveryForwards = forwards;
+                ready = completed;
+                recoveryReady = completed;
+                recoveryProfile = profile;
+                busy = false;
+            }
+            phase(operation, "connected", "Connected over SSH · Code " + completed.version);
+            main.post(() -> {
+                if (operation == generation.get() && observer != null) {
+                    if (previous == null) observer.onReady(completed);
+                    else observer.onRecovered(completed);
+                }
+            });
+            monitor(opened, operation);
+        } catch (Exception error) {
+            openedTransport.close();
+            if (opened != null) opened.disconnect();
+            synchronized (connectionLock) {
+                if (operation != generation.get()) return;
+                SshPortForwards forwards = portForwards;
+                portForwards = null;
+                if (forwards != null) forwards.invalidate();
+                busy = false; ready = null;
+            }
+            String reason = friendlyError(error);
+            phase(operation, "error", reason);
+            main.post(() -> { if (operation == generation.get() && observer != null) observer.onFailure(reason); });
+        }
     }
 
     private void monitor(Session opened, int operation) {
         Thread watcher = new Thread(() -> {
             try {
                 while (operation == generation.get() && opened.isConnected()) Thread.sleep(1000);
+                SshTransport retired;
+                CountDownLatch cleaned = new CountDownLatch(1);
                 synchronized (connectionLock) {
                     if (operation != generation.get()) return;
-                    SshPortForwards forwards = portForwards;
                     portForwards = null;
-                    if (forwards != null) forwards.invalidate();
+                    // Keep preview identities available for the automatic repair.
                     ready = null; busy = false;
+                    retired = transport; transport = null; session = null;
+                    transportCleanup = cleaned;
                 }
-                opened.disconnect();
+                if (retired != null) retired.close();
+                try { opened.disconnect(); } finally { cleaned.countDown(); }
                 String reason = "The SSH connection was interrupted. Reconnect to resume this workspace.";
                 phase(operation, "error", reason);
                 main.post(() -> { if (operation == generation.get() && observer != null) observer.onFailure(reason); });
@@ -232,25 +317,56 @@ final class ConnectionController {
     }
 
     void disconnect() {
+        final int operation;
+        synchronized (connectionLock) {
+            operation = generation.incrementAndGet();
+            busy = false; ready = null; recoveryReady = null; recoveryProfile = null;
+            profileConfigRevision = "";
+            reconnectRequested.set(false);
+            SshPortForwards retained = recoveryForwards;
+            recoveryForwards = null;
+            if (retained != null) retained.invalidate();
+        }
+        retireTransport(operation);
+    }
+
+    private CountDownLatch retireTransport(int operation) {
         CountDownLatch pending;
         ChannelExec running;
         Session opened;
+        SshTransport retired;
+        CountDownLatch completed;
         synchronized (connectionLock) {
-            generation.incrementAndGet();
-            busy = false; ready = null;
+            if (operation != generation.get()) return new CountDownLatch(0);
             SshPortForwards forwards = portForwards;
             portForwards = null;
-            if (forwards != null) forwards.invalidate();
+            if (forwards != null && recoveryReady == null) forwards.invalidate();
             pending = hostDecision;
             hostDecision = null;
             running = bootstrap;
             bootstrap = null;
             opened = session;
             session = null;
+            retired = transport;
+            transport = null;
+            completed = running != null || opened != null ? new CountDownLatch(1) : transportCleanup;
+            transportCleanup = completed;
         }
         if (pending != null) pending.countDown();
-        if (running != null) running.disconnect();
-        if (opened != null) opened.disconnect();
+        // JSch closes SSH channels before its TCP socket. A lost network can
+        // block those channel-close writes, including a Reconnect click on the
+        // UI thread. Abort the owned socket first and clean up away from UI.
+        if (retired != null) retired.close();
+        if (running != null || opened != null) {
+            Thread cleanup = new Thread(() -> {
+                try {
+                    if (running != null) running.disconnect();
+                    if (opened != null) opened.disconnect();
+                } finally { completed.countDown(); }
+            }, "vstab SSH cleanup");
+            cleanup.setDaemon(true); cleanup.start();
+        }
+        return completed;
     }
 
     void tunnelRequest(String method, JSONObject params, Consumer<JSONObject> success,
@@ -305,18 +421,24 @@ final class ConnectionController {
                 .put("localHost", forward.localHost).put("localPort", forward.localPort).put("localAddress", forward.localAddress);
     }
 
-    synchronized Ready recordWorkspace(String path) {
-        Ready workspace = ready;
-        Session opened = session;
-        if (workspace == null || opened == null || !opened.isConnected())
-            throw new IllegalStateException("This SSH session is no longer connected.");
-        if (path == null || path.length() > 4096 || path.indexOf('\0') >= 0 || (!path.isEmpty() && !path.startsWith("/")))
-            throw new IllegalArgumentException("The selected remote workspace path must be absolute.");
-        Profile profile = new Profile(workspace.host, workspace.sshPort, workspace.user, "", path, null, "", workspace.savedHostId);
-        Ready changed = new Ready(workspace.origin, path.isEmpty() ? workspace.origin + "/" : workspace.origin + "/?folder=" + encode(path),
-                profile, workspace.version, workspace.serverVersion, workspace.home, path, workspace.remotePort, workspace.cookies);
-        ready = changed;
-        return changed;
+    Ready recordWorkspace(String path) {
+        synchronized (connectionLock) {
+            Ready workspace = ready;
+            Session opened = session;
+            if (workspace == null || opened == null || !opened.isConnected())
+                throw new IllegalStateException("This SSH session is no longer connected.");
+            if (path == null || path.length() > 4096 || path.indexOf('\0') >= 0 || (!path.isEmpty() && !path.startsWith("/")))
+                throw new IllegalArgumentException("The selected remote workspace path must be absolute.");
+            Profile profile = new Profile(workspace.host, workspace.sshPort, workspace.user, "", path, null, "", workspace.savedHostId);
+            Ready changed = new Ready(workspace.origin, path.isEmpty() ? workspace.origin + "/" : workspace.origin + "/?folder=" + encode(path),
+                    profile, workspace.version, workspace.serverVersion, workspace.home, path, workspace.remotePort, workspace.cookies);
+            ready = changed;
+            recoveryReady = changed;
+            Profile previous = recoveryProfile;
+            if (previous != null) recoveryProfile = new Profile(previous.host, previous.port, previous.user,
+                    previous.password, path, previous.key, previous.passphrase, previous.savedHostId);
+            return changed;
+        }
     }
 
     private int openWorkspaceForward(Session opened, Profile profile, int remotePort, int operation) throws Exception {

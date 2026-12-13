@@ -6,7 +6,7 @@ const EXTENSION_ID = 'vstab.android-controls';
 const MAX_BYTES = 512 * 1024;
 const MAX_PENDING = 64;
 const METHODS = new Set([
-  'ssh.getState', 'ssh.readConfig', 'ssh.writeConfig', 'ssh.addHost', 'ssh.removeHost',
+  'ssh.getState', 'ssh.readConfig', 'ssh.writeConfig', 'ssh.addHost', 'ssh.showAddHost', 'ssh.removeHost',
   'ssh.connect', 'ssh.disconnect', 'ssh.reconnect', 'ssh.recordWorkspace',
   'ssh.importKey', 'ssh.pickKey', 'ssh.respondPrompt', 'workspace.local', 'app.about', 'window.new',
   'documents.getState', 'documents.pickFolder', 'documents.pickFile', 'documents.openApproved', 'documents.sync', 'documents.resolve',
@@ -108,8 +108,9 @@ export function createNativeControlIntegration({
     if (encodedSize(body) > MAX_BYTES) {
       fail(message.id, 'Unavailable', 'SSH control request exceeds the message limit.'); return;
     }
+    const timeout = message.method === 'ssh.showAddHost' ? Math.max(requestTimeoutMs, 30 * 60 * 1000) : requestTimeoutMs;
     const item = {body, timer: setTimeout(() => fail(message.id, 'Unavailable',
-      nativePort ? 'The native SSH operation timed out.' : 'The native SSH control channel did not become ready.'), requestTimeoutMs)};
+      nativePort ? 'The native SSH operation timed out.' : 'The native SSH control channel did not become ready.'), timeout)};
     pending.set(message.id, item);
     if (message.method === 'files.paste') {
       // The first-party UI command asks the main frame to perform one explicit

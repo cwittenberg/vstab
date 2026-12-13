@@ -93,6 +93,7 @@ def package(legacy_assets, core, provenance_file, output):
         hook_root = Path(__file__).resolve().parent.parent / 'workbench/local'
         manifest['menuStabilityPatch'] = runpy.run_path(str(hook_root / 'patch-menu-stability.py'))['patch_file'](local_entrypoint)
         manifest['windowMenuPatch'] = runpy.run_path(str(hook_root / 'patch-window-menu.py'))['patch_file'](local_entrypoint)
+        manifest['quickInputDismissalPatch'] = runpy.run_path(str(hook_root / 'patch-quick-input-dismissal.py'))['patch_file'](local_entrypoint)
         files['static/out/' + entrypoint] = {'sha256': digest(local_entrypoint), 'bytes': local_entrypoint.stat().st_size}
         manifest['fileCount'] = len(files)
         manifest['sharedBackendAssets'] = shared

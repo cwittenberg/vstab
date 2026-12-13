@@ -52,6 +52,28 @@ class WindowMenu(unittest.TestCase):
         self.assertEqual([item['command']['id'] for item in file], ['existing', 'old', 'localized'])
         self.assertEqual([item['command']['id'] for item in settings], ['late', 'mcp'])
 
+    def test_code_server_logout_is_removed_from_all_menus_and_account_signout_remains(self):
+        # code-server contributes this to its Home menu and the palette; it
+        # can also appear under File in embedded layouts. Query each registry
+        # after a late contribution, including a translated command title.
+        script = ('const items=[];globalThis.__vstabControlOptions='
+                  '{messagePorts:new Map([["vstab.android-controls",{}]])};'
+                  'items.push({menu:"File",item:{command:{id:"code-server.logout",title:"Sign out of code-server"}}});'
+                  + HOOK['patch'](FIXTURE)
+                  + ';for(const menu of ["File","Home","CommandPalette"]){'
+                  'registry.appendMenuItem(menu,{command:{id:"code-server.logout",title:{value:"Abmelden",original:"Sign out of code-server"}}});'
+                  'registry.appendMenuItem(menu,{command:{id:"github.signOut",title:"Sign Out"}});}'
+                  'console.log(JSON.stringify(["File","Home","CommandPalette"].map(menu=>registry.getMenuItems(menu))));')
+        menus = json.loads(subprocess.check_output(['node', '-e', script], text=True))
+        for menu in menus:
+            ids = [item['command']['id'] for item in menu]
+            self.assertNotIn('code-server.logout', ids)
+            self.assertIn('github.signOut', ids)
+
+    def test_non_android_code_server_logout_remains_available(self):
+        file, _ = self.menus(False, 'registry.appendMenuItem("File",{command:{id:"code-server.logout",title:"Sign out of code-server"}});')
+        self.assertIn('code-server.logout', [item['command']['id'] for item in file])
+
     def test_repeat_packaging_is_identical_and_rejects_altered_output(self):
         patched = HOOK['patch'](FIXTURE)
         self.assertEqual(HOOK['patch'](patched), patched)

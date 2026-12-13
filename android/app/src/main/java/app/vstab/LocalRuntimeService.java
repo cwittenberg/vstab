@@ -42,6 +42,18 @@ public final class LocalRuntimeService extends Service {
         return START_NOT_STICKY;
     }
 
+    @Override public void onTaskRemoved(Intent rootIntent) {
+        // Removing one independent workspace must not stop the others. Stop
+        // shared Linux only after the application's last task disappears.
+        android.app.ActivityManager tasks = getSystemService(android.app.ActivityManager.class);
+        if (tasks != null && tasks.getAppTasks().isEmpty()) {
+            runtime.stop();
+            stopForeground(STOP_FOREGROUND_REMOVE);
+            stopSelf();
+        }
+        super.onTaskRemoved(rootIntent);
+    }
+
     @Override public void onDestroy() { runtime.stop(); super.onDestroy(); }
     @Override public IBinder onBind(Intent intent) { return null; }
 }

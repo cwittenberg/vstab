@@ -39,6 +39,12 @@ public final class VstabApplication extends Application {
         if (controller != null) controller.close();
         windows.release(id);
         synchronized (workbenches) { workbenches.remove(id); workbenches.remove(id + ":local"); }
+        // Home and switching apps keep development running. Explicitly closing
+        // the last workspace quits its Linux environment as well.
+        if (windows.count() == 0) {
+            runtime.stop();
+            stopService(new android.content.Intent(this, LocalRuntimeService.class));
+        }
     }
     void registerWorkbench(String id, BundledWorkbench client) {
         synchronized (workbenches) { workbenches.put(id, client); }

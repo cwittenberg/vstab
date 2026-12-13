@@ -43,6 +43,7 @@ final class LocalRuntimeManager {
     private final LinuxEnvironmentStore selection;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
+    private final SshRecoveryScheduler connectionRecovery = new SshRecoveryScheduler(worker);
     private final CopyOnWriteArrayList<Observer> observers = new CopyOnWriteArrayList<>();
     private final AtomicInteger generation = new AtomicInteger();
     private final ArrayDeque<String> tail = new ArrayDeque<>();
@@ -63,6 +64,7 @@ final class LocalRuntimeManager {
     private volatile String failure;
     private volatile Process process;
     private volatile Session ssh;
+    private volatile SshTransport guestTransport;
     private volatile SshPortForwards forwards;
     private volatile LocalEditorGateway gateway;
     private String gatewayEnvironmentId;
@@ -80,6 +82,17 @@ final class LocalRuntimeManager {
     private volatile File activeBootstrap;
     private volatile String activeEnvironmentId;
     private volatile String activeTermuxAbi;
+    private volatile GuestConnection guestConnection;
+
+    private static final class GuestConnection {
+        final File keys;
+        final int port;
+        final JSONObject hostKey;
+        final String username;
+        GuestConnection(File keys, int port, JSONObject hostKey, String username) {
+            this.keys = keys; this.port = port; this.hostKey = hostKey; this.username = username;
+        }
+    }
 
     LocalRuntimeManager(Context context) {
         this.context = context.getApplicationContext(); selection = new LinuxEnvironmentStore(context);
@@ -89,6 +102,32 @@ final class LocalRuntimeManager {
     boolean isStarting() { return starting; }
     boolean isConfigured() { return !selection.provider().isEmpty(); }
     String selectedProvider() { return selection.provider(); }
+    /** Restore the control transport after Android suspends it, keeping Linux and the editor intact. */
+    void resume() {
+        ConnectionController.Ready workspace = ready;
+        GuestConnection target = guestConnection;
+        if (workspace == null || target == null) return;
+        int operation = generation.get();
+        connectionRecovery.resume(() -> currentWorkspace(operation, workspace),
+            () -> {
+                Session previous = ssh;
+                SshTransport carrier = guestTransport;
+                return SshSessionHealth.check(previous, 5000, () -> currentWorkspace(operation, workspace),
+                        () -> { if (carrier != null) carrier.close(); });
+            }, () -> {
+                publish(operation, "Restoring the Linux connection…");
+                // The editor uses its own direct transport. Replacing only these
+                // control channels preserves unsaved editor buffers and running commands.
+                closeGuestConnection();
+                check(operation);
+                connectGuest(target, operation, 10000);
+                check(operation);
+                publish(operation, "Workspace ready");
+            }, error -> publish(operation, "The Linux connection could not be restored. Return to VStab to retry."));
+    }
+    private boolean currentWorkspace(int operation, ConnectionController.Ready workspace) {
+        return operation == generation.get() && ready == workspace;
+    }
     JSONObject androidStorageStatus() throws Exception {
         JSONObject result = AndroidSharedStorage.status(context);
         boolean mounted = result.getBoolean("granted") && files != null && sharedStorageBroker == files && sharedStorageVerifiedBroker == files;
@@ -243,6 +282,8 @@ final class LocalRuntimeManager {
     }
     synchronized void stop() {
         int operation = generation.incrementAndGet(); starting = false; ready = null;
+        SshTransport transport = guestTransport;
+        if (transport != null) transport.close();
         if (gateway != null) gateway.withdrawBackend();
         worker.execute(() -> {
             try { closeEnvironment(); }
@@ -380,7 +421,9 @@ final class LocalRuntimeManager {
             if (report == null || !selection.environmentId().equals(report.getString("environmentId"))) throw new IOException("The Linux machine identity did not match.");
             LinuxGuestIdentity identity = LinuxGuestIdentity.fromReport(report);
             publish(operation, "Connecting to Linux…");
-            connectGuest(keys, sshPort, report.getJSONObject("sshHostKey"), identity.username);
+            GuestConnection target = new GuestConnection(keys, sshPort, report.getJSONObject("sshHostKey"), identity.username);
+            connectGuest(target, operation, 30000);
+            guestConnection = target;
             publish(operation, "Checking your workspace…");
             LinuxPlatformUpdate.verify(context, ssh, report, environment, () -> check(operation));
             if (gateway != null && !selection.environmentId().equals(gatewayEnvironmentId)) {
@@ -454,9 +497,9 @@ final class LocalRuntimeManager {
     }
     private static String qemuPath(File file) { return file.getAbsolutePath().replace(",", ",,"); }
 
-    private void connectGuest(File keys, int port, JSONObject key, String username) throws Exception {
-        byte[] expected = Base64.getDecoder().decode(key.getString("key"));
-        JSch client = new JSch(); client.addIdentity(keys.getAbsolutePath());
+    private void connectGuest(GuestConnection target, int operation, int timeoutMs) throws Exception {
+        byte[] expected = Base64.getDecoder().decode(target.hostKey.getString("key"));
+        JSch client = new JSch(); client.addIdentity(target.keys.getAbsolutePath());
         client.setHostKeyRepository(new HostKeyRepository() {
             public int check(String host, byte[] offered) { return MessageDigest.isEqual(expected, offered) ? OK : CHANGED; }
             public void add(HostKey key, com.jcraft.jsch.UserInfo user) { }
@@ -466,19 +509,32 @@ final class LocalRuntimeManager {
             public HostKey[] getHostKey() { return new HostKey[0]; }
             public HostKey[] getHostKey(String host, String type) { return new HostKey[0]; }
         });
-        Session opened = client.getSession(username, "127.0.0.1", port);
+        Session opened = client.getSession(target.username, "127.0.0.1", target.port);
         opened.setConfig("StrictHostKeyChecking", "yes"); opened.setConfig("PreferredAuthentications", "publickey");
-        opened.setServerAliveInterval(15000); opened.setServerAliveCountMax(3); opened.connect(30000); ssh = opened;
-        browserBridge = new LinuxBrowserBridge(new LinuxBrowserBridge.Transport() {
+        opened.setServerAliveInterval(15000); opened.setServerAliveCountMax(3);
+        SshTransport transport = new SshTransport(timeoutMs);
+        guestTransport = transport; opened.setSocketFactory(transport);
+        try { opened.connect(timeoutMs); check(operation); }
+        catch (Exception error) { transport.close(); opened.disconnect(); throw error; }
+        LinuxBrowserBridge browser = new LinuxBrowserBridge(new LinuxBrowserBridge.Transport() {
             public JSONObject helper(String mode, String... arguments) throws Exception { return guestBrowserHelper(opened, mode, arguments); }
             public int forward(String address, int port, String remote) throws Exception { return opened.setPortForwardingL(address, port, remote, port); }
             public void remove(String address, int port) throws Exception { opened.delPortForwardingL(address, port); }
         }, bootReport.getInt("backendPid"));
-        forwards = new SshPortForwards("127.0.0.21", new SshPortForwards.Transport() {
+        SshPortForwards.Transport portTransport = new SshPortForwards.Transport() {
             public boolean isConnected() { return opened.isConnected(); }
             public int open(String host, int local, String remote, int destination) throws Exception { return opened.setPortForwardingL(host, local, remote, destination); }
             public void close(String host, int local) throws Exception { opened.delPortForwardingL(host, local); }
-        });
+        };
+        try {
+            SshPortForwards retained = forwards;
+            if (retained == null) retained = new SshPortForwards("127.0.0.21", portTransport);
+            else retained.rebind(portTransport);
+            check(operation);
+            ssh = opened; browserBridge = browser; forwards = retained;
+        } catch (Exception error) {
+            transport.close(); browser.close(); opened.disconnect(); throw error;
+        }
     }
 
     private JSONObject browserRequest(JSONObject request, int operation) throws Exception {
@@ -605,12 +661,14 @@ final class LocalRuntimeManager {
         }, "vstab Linux console"); reader.setDaemon(true); reader.start();
     }
     private void closeEnvironment() {
+        guestConnection = null;
         File bootstrap = activeBootstrap; activeBootstrap = null;
         String environmentId = activeEnvironmentId;
         if (bootstrap != null && environmentId != null) {
             try { Files.write(new File(bootstrap, "stop-request").toPath(), environmentId.getBytes(StandardCharsets.UTF_8)); }
             catch (IOException ignored) { }
         }
+        SshTransport transport = guestTransport; guestTransport = null; if (transport != null) transport.close();
         LinuxBrowserBridge browser = browserBridge; browserBridge = null; if (browser != null) browser.close();
         SshPortForwards ports = forwards; forwards = null; if (ports != null) ports.invalidate();
         Session opened = ssh; ssh = null;
@@ -640,6 +698,12 @@ final class LocalRuntimeManager {
         sharedStorageBroker = null; sharedStorageVerifiedBroker = null; sharedStorageGeneration.incrementAndGet();
         if (controls != null) { controls.close(); controls = null; }
         activeEnvironmentId = null;
+    }
+
+    private void closeGuestConnection() {
+        SshTransport transport = guestTransport; guestTransport = null; if (transport != null) transport.close();
+        LinuxBrowserBridge browser = browserBridge; browserBridge = null; if (browser != null) browser.close();
+        Session opened = ssh; ssh = null; if (opened != null) opened.disconnect();
     }
 
     private void startTermux(JSONObject guest, String abi, File bootstrap, File machine, String token, int sshPort, int editorPort, LinuxPlatformBoot platform) throws Exception {

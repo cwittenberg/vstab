@@ -28,7 +28,10 @@ class CDP {
     });
   }
   static async connect(targetId = process.env.VSTAB_CDP_TARGET) {
-    const deadline=Date.now()+90000;
+    const connectTimeoutMs = Number(process.env.VSTAB_CDP_CONNECT_TIMEOUT_MS || '90000');
+    if (!Number.isFinite(connectTimeoutMs) || connectTimeoutMs < 1)
+      throw new Error('VSTAB_CDP_CONNECT_TIMEOUT_MS must be a positive number.');
+    const deadline=Date.now()+connectTimeoutMs;
     let target;
     while(!target && Date.now()<deadline){
       try {

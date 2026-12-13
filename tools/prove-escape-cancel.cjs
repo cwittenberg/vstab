@@ -20,7 +20,7 @@ const adb = (...args) => execFileSync(executable, ['-s', serial, ...args], {maxB
 const visible = selector => `([...document.querySelectorAll(${JSON.stringify(selector)})].some(e=>e.checkVisibility({checkVisibilityCSS:true})&&e.getBoundingClientRect().height>0))`;
 const nameInput = '.explorer-item-edited input';
 const palette = '.quick-input-widget';
-const report = {device: serial, input: 'Android input keyevent KEYCODE_ESCAPE; ordinary command-palette and Explorer UI',
+const report = {device: serial, input: 'Android input keyevent KEYCODE_ENTER / KEYCODE_ESCAPE; ordinary command-palette and Explorer UI',
   physicalDeviceTested: false, checks: [], screenshots: []};
 let c;
 
@@ -36,12 +36,12 @@ function assertNoNativeExitDialog(stage) {
   assert.doesNotMatch(xml, /text="(?:Stop Linux|Keep running|Local workspace)"/, stage + ': Escape must not invoke Android workspace exit');
 }
 async function nativeEscape(stage, expectedToClose) {
-  const before = await c.evaluate('globalThis.__vstabEscapeProof.length');
+  const before = await c.evaluate('globalThis.__vstabKeyboardProof.length');
   adb('shell', 'input', 'keyevent', 'KEYCODE_ESCAPE');
   if (expectedToClose) await c.waitFor('!' + visible(expectedToClose));
-  await c.waitFor(`globalThis.__vstabEscapeProof.length > ${before}`);
+  await c.waitFor(`globalThis.__vstabKeyboardProof.length > ${before}`);
   await delay(350);
-  const events = await c.evaluate(`globalThis.__vstabEscapeProof.slice(${before})`);
+  const events = await c.evaluate(`globalThis.__vstabKeyboardProof.slice(${before})`);
   assert.ok(events.some(event => event.type === 'keydown' && event.trusted), stage + ': actual Android keydown must reach the workbench');
   assert.ok(events.some(event => event.type === 'keyup' && event.trusted), stage + ': actual Android keyup must reach the workbench');
   assertNoNativeExitDialog(stage);
@@ -66,11 +66,26 @@ async function nativeEscape(stage, expectedToClose) {
     await c.waitFor(visible('.part.statusbar'), 90000);
     report.initialUrl = await c.evaluate('location.href');
     report.targetId = c.target.id;
-    await c.evaluate(`globalThis.__vstabEscapeProof=[];for(const type of ['keydown','keyup'])window.addEventListener(type,event=>{
-      if(event.key==='Escape')queueMicrotask(()=>__vstabEscapeProof.push({type:event.type,key:event.key,trusted:event.isTrusted,prevented:event.defaultPrevented}));
+    await c.evaluate(`globalThis.__vstabKeyboardProof=[];for(const type of ['keydown','keyup'])window.addEventListener(type,event=>{
+      if(['Escape','Enter'].includes(event.key))queueMicrotask(()=>__vstabKeyboardProof.push({type:event.type,key:event.key,trusted:event.isTrusted,prevented:event.defaultPrevented}));
     },true)`);
 
     for (const [kind, label] of [['file', 'File: New File...'], ['folder', 'File: New Folder...']]) {
+      await command(c, label);
+      await c.waitFor(visible(nameInput));
+      const committed = 'vstab-enter-' + kind + '-' + Date.now();
+      await typeKeys(c, committed);
+      assert.equal(await c.evaluate(`document.querySelector(${JSON.stringify(nameInput)}).value`), committed);
+      const before = await c.evaluate('globalThis.__vstabKeyboardProof.length');
+      adb('shell', 'input', 'keyevent', 'KEYCODE_ENTER');
+      await c.waitFor('!' + visible(nameInput));
+      await c.waitFor(`[...document.querySelectorAll('.explorer-item .label-name')].some(e=>e.textContent===${JSON.stringify(committed)})`);
+      const events = await c.evaluate(`globalThis.__vstabKeyboardProof.slice(${before})`);
+      assert.ok(events.some(event => event.type === 'keydown' && event.key === 'Enter' && event.trusted),
+        'New ' + kind + ': actual Android Enter must reach the workbench and commit the typed name');
+      report.checks.push({stage: 'new-' + kind + '-enter', passed: true, created: committed, events});
+      capture('new-' + kind + '-enter');
+
       await command(c, label);
       await c.waitFor(visible(nameInput));
       assert.ok(await c.evaluate(`document.activeElement?.matches(${JSON.stringify(nameInput)})`), 'New ' + kind + ' name input must have keyboard focus');
@@ -87,7 +102,7 @@ async function nativeEscape(stage, expectedToClose) {
     await c.waitFor(visible(palette));
     capture('palette-before-escape');
     await nativeEscape('command-palette', palette);
-    await nativeEscape('bare-escape');
+    for (let repeat = 1; repeat <= 3; repeat++) await nativeEscape('bare-escape-' + repeat);
   } catch (caught) {
     error = caught;
     report.error = caught.stack;
@@ -98,5 +113,5 @@ async function nativeEscape(stage, expectedToClose) {
     fs.writeFileSync(path.join(output, 'proof.json'), JSON.stringify(report, null, 2) + '\n');
   }
   if (error) throw error;
-  console.log('PASS: Android Escape cancels New File, New Folder and command palette; bare Escape leaves the workspace open');
+  console.log('PASS: Android Enter creates files/folders; Escape cancels inputs and palette; repeated bare Escape leaves Linux running');
 })().catch(error => { console.error(error); process.exitCode = 1; });

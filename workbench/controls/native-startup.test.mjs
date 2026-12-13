@@ -21,6 +21,25 @@ function harness(origin = 'http://localhost:35721', options = {}) {
 }
 const request = (id, method = 'ssh.getState', params = {}) => ({v: 1, id, method, params});
 
+test('Add SSH Host reaches Android and preserves the form across ordinary RPC timeouts', async () => {
+  const h = harness('http://localhost:35721', {requestTimeoutMs: 10});
+  try {
+    const native = h.attach();
+    const received = once(native, 'message');
+    h.worker.postMessage(request(1, 'ssh.showAddHost'));
+    assert.deepEqual(JSON.parse((await received)[0]), request(1, 'ssh.showAddHost'));
+    let timedOut = false;
+    const observe = () => { timedOut = true; };
+    h.worker.on('message', observe);
+    await new Promise(resolve => setTimeout(resolve, 30));
+    h.worker.off('message', observe);
+    assert.equal(timedOut, false, 'Filling the form must outlive the data RPC deadline.');
+    const response = once(h.worker, 'message');
+    native.postMessage(JSON.stringify({v: 1, id: 1, ok: true, result: {profileId: 'saved-host'}}));
+    assert.equal((await response)[0].result.profileId, 'saved-host');
+  } finally { h.close(); }
+});
+
 test('zoom menu commands cross the real first-party worker and native ports', async () => {
   const h = harness();
   try {

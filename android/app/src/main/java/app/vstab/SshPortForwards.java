@@ -32,7 +32,7 @@ final class SshPortForwards {
 
     final String connectionId = UUID.randomUUID().toString();
     private final String localHost;
-    private final Transport transport;
+    private Transport transport;
     private final Map<String, Forward> forwards = new LinkedHashMap<>();
     private volatile boolean active = true;
 
@@ -113,6 +113,29 @@ final class SshPortForwards {
     synchronized List<Forward> list() {
         requireActive();
         return new ArrayList<>(forwards.values());
+    }
+
+    /** Resume this same workspace with its existing port handles and addresses. */
+    synchronized void rebind(Transport replacement) throws Exception {
+        if (!active || !replacement.isConnected())
+            throw new IllegalStateException("This SSH connection is no longer connected.");
+        List<Integer> opened = new ArrayList<>();
+        try {
+            for (Forward forward : forwards.values()) {
+                int port = replacement.open(localHost, forward.localPort, forward.remoteHost, forward.remotePort);
+                opened.add(port);
+                // Existing browser URLs and Ports rows must keep their actual
+                // address. A collision is retryable, never a silent reroute.
+                if (port != forward.localPort)
+                    throw new IllegalStateException("The previous forwarded port is unavailable.");
+                if (!active || !replacement.isConnected())
+                    throw new IllegalStateException("This SSH connection is no longer connected.");
+            }
+            transport = replacement;
+        } catch (Exception failure) {
+            for (int port : opened) try { replacement.close(localHost, port); } catch (Exception ignored) { }
+            throw failure;
+        }
     }
 
     /** Synchronous revocation; the SSH session closes its listeners on disconnect. */

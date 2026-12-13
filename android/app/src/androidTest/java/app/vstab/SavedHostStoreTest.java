@@ -12,6 +12,8 @@ import org.junit.Before;
 import org.junit.Test;
 
 import java.io.File;
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.Comparator;
 import java.util.UUID;
@@ -87,5 +89,45 @@ public final class SavedHostStoreTest {
             store.save(null, "Bad key", "example.test", 22, "developer", "", true, Uri.parse("file:///private/key"));
             fail("Private keys must come through Android document grants.");
         } catch (IllegalArgumentException expected) { }
+    }
+
+    @Test public void editedIdentityFileUsesConfiguredBytesInsteadOfTheRememberedDocumentKey() throws Exception {
+        SavedHostStore store = new SavedHostStore(context);
+        Uri oldDocument = Uri.parse("content://obsolete-provider/old-private-key");
+        SavedHostStore.Host original = store.save(null, "Work", "example.test", 22,
+                "developer", "", true, oldDocument);
+        assertEquals(oldDocument, original.key);
+        File configuredKey = new File(directory, "home/.ssh/current-key");
+        byte[] expected = "the newly configured private identity".getBytes(StandardCharsets.UTF_8);
+        Files.write(configuredKey.toPath(), expected);
+        store.config.writeConfig("Host Work\n HostName example.test\n User developer\n"
+                + " IdentityFile ~/.ssh/current-key\n PreferredAuthentications publickey\n",
+                store.config.readConfig().revision);
+
+        SavedHostStore.Host current = store.find(original.id);
+        assertNull("Config edits must suppress stale document-key metadata", current.key);
+        assertFalse(current.publicMetadata(false).getBoolean("hasImportedKey"));
+        assertEquals(1, current.configured.identityPaths.size());
+        Uri selected = NativeSshKeys.resolve(context, current.configured.identityFile, current.configured);
+        assertEquals(Uri.fromFile(configuredKey.getCanonicalFile()), selected);
+        try (InputStream bytes = context.getContentResolver().openInputStream(selected)) {
+            assertNotNull(bytes);
+            byte[] actual = new byte[expected.length];
+            assertEquals(actual.length, bytes.read(actual));
+            assertArrayEquals(expected, actual);
+        }
+    }
+
+    @Test public void identityNoneSuppressesAMigratedDocumentKeyOnAndroid() throws Exception {
+        SavedHostStore store = new SavedHostStore(context);
+        SavedHostStore.Host original = store.save(null, "Work", "example.test", 22,
+                "developer", "", true, Uri.parse("content://obsolete-provider/old-private-key"));
+        store.config.writeConfig("Host Work\n User developer\n IdentityFile none\n",
+                store.config.readConfig().revision);
+        SavedHostStore.Host current = store.find(original.id);
+        assertNull(current.key);
+        assertTrue(current.configured.identityFilesSpecified);
+        assertTrue(current.configured.identityPaths.isEmpty());
+        assertFalse(current.useKey);
     }
 }

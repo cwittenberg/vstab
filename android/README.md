@@ -18,8 +18,8 @@ python3 tools/build-android-release.py
 ```
 
 The script builds and verifies a signed Play bundle and APK, runs release lint,
-and writes `dist/vstab-0.2.5-24-arm64-v8a.aab`,
-`dist/vstab-0.2.5-24-arm64-v8a.apk` and checksums.
+and writes `dist/vstab-0.2.8-27-arm64-v8a.aab`,
+`dist/vstab-0.2.8-27-arm64-v8a.apk` and checksums.
 Upload the `.aab` to Google Play; use the `.apk` for direct installation.
 Building does not publish the app.
 
@@ -59,6 +59,8 @@ generated classes retain the `app.vstab` namespace; the launcher component is
 
 The editor keeps its status bar visible and hides Android's bottom navigation
 strip to leave more room for your work. Swipe from the edge to reveal system navigation.
+VS Code uses your hardware keyboard; focusing its text fields does not open the
+onscreen keyboard or its navigation strip.
 
 ### Android files in the local terminal
 
@@ -104,11 +106,22 @@ Use the menu if your Android device reserves a keyboard shortcut.
 
 Use Remote SSH for projects on another computer or server.
 
-1. Open **Remote Explorer** and add a host.
-2. Connect, check its fingerprint, and enter a password or import an SSH key.
-3. Use **File → Open Folder...** to select the remote project.
+While Linux starts, choose **Connect to saved SSH host…** to select an existing
+SSH configuration and connect immediately. Encrypted keys ask for their
+passphrase for that connection. Passwords and passphrases are never saved.
 
-Disconnect to return to local work. Android force-stop or reboot ends local processes.
+1. Open **Remote Explorer → Add New SSH Host...**.
+2. Enter the hostname, username and port. Choose **Private key → Choose private key…** to pick a file through Android Files, or select **Password**.
+3. Choose **Add Host**, connect and check the server fingerprint.
+4. Use **File → Open Folder...** to select the remote project.
+
+The form shows the selected **IdentityFile**. Enter moves between fields and submits from the key field; Escape cancels. Escape never closes Linux.
+
+Disconnect to return to local work. Closing the last VStab window stops Linux; pressing Home keeps it running in the background.
+
+Returning after screen-off or switching apps checks and restores interrupted
+connections. Reconnecting to the current SSH host keeps your open editor and
+unsaved changes.
 
 ## Remote web previews
 

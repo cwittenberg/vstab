@@ -70,13 +70,14 @@ final class SshConfigStore {
         final int port;
         final int configLine;
         final List<String> identityPaths, diagnostics;
-        final boolean identitiesOnly, connectable, editable;
+        final boolean identitiesOnly, identityFilesSpecified, connectable, editable;
         Host(String alias, String hostname, int port, String user, List<String> identities,
-             boolean identitiesOnly, String auth, List<String> diagnostics, boolean editable, int configLine) {
+             boolean identitiesOnly, boolean identityFilesSpecified, String auth, List<String> diagnostics, boolean editable, int configLine) {
             this.id = idForAlias(alias); this.alias = alias; this.hostname = hostname; this.host = hostname;
             this.port = port; this.user = user; this.identityPaths = Collections.unmodifiableList(new ArrayList<>(identities));
             this.identityFile = identities.isEmpty() ? "" : identities.get(0);
             this.identitiesOnly = identitiesOnly; this.preferredAuthentications = auth;
+            this.identityFilesSpecified = identityFilesSpecified;
             this.diagnostics = Collections.unmodifiableList(new ArrayList<>(new LinkedHashSet<>(diagnostics)));
             this.connectable = this.diagnostics.isEmpty(); this.editable = editable;
             this.configLine = configLine;
@@ -186,7 +187,7 @@ final class SshConfigStore {
 
     private Host resolve(String alias, List<Line> lines) {
         Map<String, String> options = new LinkedHashMap<>(); List<String> identities = new ArrayList<>(), problems = new ArrayList<>();
-        boolean active = true, editable = true; int configLine = 0; boolean located = false;
+        boolean active = true, editable = true, identityFilesSpecified = false; int configLine = 0; boolean located = false;
         for (Line line : lines) {
             if (line.parseError != null) { if (active || line.key.equals("host")) problems.add(line.location() + ": " + line.parseError); if (line.key.equals("host")) active = false; continue; }
             if (line.key.isEmpty() || line.key.equals("include")) continue;
@@ -196,7 +197,7 @@ final class SshConfigStore {
             if (line.key.equals("vstabincludeerror")) { problems.add(line.values.isEmpty() ? line.argument : line.values.get(0)); continue; }
             if (!FIELDS.contains(line.key)) { problems.add(line.location() + ": " + line.key + " is not supported by vstab. Edit SSH configuration before connecting."); continue; }
             if (line.values.size() != 1) { problems.add(line.location() + ": " + line.key + " needs one value (quote paths containing spaces)."); continue; }
-            if (line.key.equals("identityfile")) { if (!line.values.get(0).equalsIgnoreCase("none")) identities.add(line.values.get(0)); }
+            if (line.key.equals("identityfile")) { identityFilesSpecified = true; if (!line.values.get(0).equalsIgnoreCase("none")) identities.add(line.values.get(0)); }
             else options.putIfAbsent(line.key, line.values.get(0));
         }
         String user = options.getOrDefault("user", System.getProperty("user.name", ""));
@@ -215,7 +216,7 @@ final class SshConfigStore {
         for (String method : auth.split(",", -1)) if (!Arrays.asList("publickey", "password").contains(method))
             problems.add("PreferredAuthentications contains unsupported method: " + method);
         if (!validEndpoint(hostname) || user.isEmpty() || user.matches(".*[\\s/@\\\\].*")) problems.add("Enter a valid HostName and User before connecting.");
-        return new Host(alias, hostname, port, user, expandedIdentities, only.equalsIgnoreCase("yes"), auth, problems, editable, configLine);
+        return new Host(alias, hostname, port, user, expandedIdentities, only.equalsIgnoreCase("yes"), identityFilesSpecified, auth, problems, editable, configLine);
     }
 
     private String expand(String value, String hostname, String alias, String user, int port, List<String> problems, boolean identity) {
@@ -292,7 +293,14 @@ final class SshConfigStore {
         if (identities == null) identities = Collections.emptyList();
         StringBuilder block = new StringBuilder("Host ").append(quote(alias)).append('\n')
                 .append("    HostName ").append(quote(hostname)).append('\n').append("    User ").append(quote(user)).append('\n').append("    Port ").append(port).append('\n');
-        for (String identity : identities) block.append("    IdentityFile ").append(quote(identity)).append('\n');
+        for (String identity : identities) {
+            String portable = SshIdentityPath.portable(home, identity);
+            // Native paths came from an already-expanded profile. Preserve any
+            // literal percent in its filename when the saved config is parsed.
+            if (identity.startsWith(new File(home, ".ssh").getAbsolutePath() + "/"))
+                portable = portable.replace("%", "%%");
+            block.append("    IdentityFile ").append(quote(portable)).append('\n');
+        }
         block.append("    IdentitiesOnly ").append(identitiesOnly ? "yes" : "no").append('\n');
         if (preferredAuthentications != null && !preferredAuthentications.isEmpty()) block.append("    PreferredAuthentications ").append(quote(preferredAuthentications)).append('\n');
         synchronized (monitor) {

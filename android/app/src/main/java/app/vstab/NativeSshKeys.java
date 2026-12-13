@@ -71,16 +71,11 @@ final class NativeSshKeys {
     }
 
     static Uri resolve(Context context, String requested, SshConfigStore.Host host) throws IOException {
-        String home = new File(context.getFilesDir(), "home").getCanonicalPath();
         // SshConfigStore has already expanded OpenSSH tokens. Expanding again
         // would corrupt literal percent sequences originally written as %%.
-        String path = requested;
-        if (path.equals("~")) path = home;
-        else if (path.startsWith("~/")) path = home + path.substring(1);
-        else if (!path.startsWith("/")) path = home + "/" + path;
-        File key = new File(path).getCanonicalFile();
+        File key = SshIdentityPath.resolve(new File(context.getFilesDir(), "home"), requested);
         if (!key.isFile() || !key.canRead() || key.length() > 1024 * 1024)
-            throw new IOException("The configured IdentityFile is unavailable. Import a key or correct its path in SSH config.");
+            throw new IOException("The configured IdentityFile is unavailable: " + requested + ". Import a key or correct its path in SSH config.");
         return Uri.fromFile(key);
     }
 }

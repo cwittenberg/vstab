@@ -17,6 +17,7 @@ import android.view.KeyEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowInsets;
+import android.view.WindowManager;
 import android.view.inputmethod.InputMethodManager;
 import android.webkit.CookieManager;
 import android.webkit.WebChromeClient;
@@ -89,6 +90,19 @@ public class MainActivity extends Activity implements ConnectionController.Obser
     private ProgressBar progress;
     private Uri keyUri;
     private WebView web;
+    private boolean activityResumed;
+    private final java.util.Set<WebView> failedWorkbenchLoads = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+    private final Runnable connectionRecovery = new Runnable() {
+        @Override public void run() {
+            if (!activityResumed || isFinishing() || isDestroyed()) return;
+            if (runtime != null) runtime.resume();
+            if (connection != null && active != null && !active.localRuntime && !formOpen) {
+                if (failedWorkbenchLoads.contains(web)) connection.reconnect();
+                else connection.resume();
+            }
+            root.postDelayed(this, 15000);
+        }
+    };
     private final java.util.Set<Integer> zoomKeysDown = new java.util.HashSet<>();
     private ConnectionController.Ready active;
     private BundledWorkbench bundled;
@@ -104,6 +118,9 @@ public class MainActivity extends Activity implements ConnectionController.Obser
     private final java.util.concurrent.ExecutorService keyWorker = java.util.concurrent.Executors.newSingleThreadExecutor();
     private String sshPhase = "disconnected", sshMessage = "", sshProfileId = "", sshConnectionId = "";
     private PendingSshKey pendingSshKey;
+    private SshHostDialog sshHostDialog;
+    private WebView sshHostDialogSource;
+    private Runnable sshHostDialogTimeout;
     private String formHostId;
     private android.os.FileObserver configObserver;
     private PendingSshPrompt pendingSshPrompt;
@@ -265,12 +282,38 @@ public class MainActivity extends Activity implements ConnectionController.Obser
             useLightSystemBarIcons();
             root.post(this::useLightSystemBarIcons);
             if (web != null && active != null && !formOpen
-                    && NativeSshBridge.matchesOrigin(web.getUrl(), active.origin))
+                    && NativeSshBridge.matchesOrigin(web.getUrl(), active.origin)) {
+                useWorkbenchKeyboard(true);
                 WorkbenchZoom.apply(web, WorkbenchZoom.load(this));
+            }
         }
     }
 
+    private void useWorkbenchKeyboard(boolean hardwareOnly) {
+        if (!hardwareOnly) {
+            getWindow().clearFlags(WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM);
+            getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
+            return;
+        }
+        // Keep the window and Chromium focused for real keyboard events, while
+        // preventing every workbench input (including extension frames) from
+        // becoming an Android IME target. Hiding once alone permits the next
+        // focused input to summon the keyboard's navigation/accessory strip.
+        View focused = getCurrentFocus();
+        InputMethodManager manager = getSystemService(InputMethodManager.class);
+        if (manager != null && focused != null)
+            manager.hideSoftInputFromWindow(focused.getWindowToken(), 0);
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM);
+        getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN
+                | WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
+        if (android.os.Build.VERSION.SDK_INT >= 30 && getWindow().getInsetsController() != null)
+            getWindow().getInsetsController().hide(WindowInsets.Type.ime());
+        useLightSystemBarIcons();
+    }
+
     private void showConnect() {
+        useWorkbenchKeyboard(false);
+        if (sshHostDialog != null) sshHostDialog.cancel();
         cancelAndroidStorageRequest();
         clearRuntimeProgressViews();
         cancelSshPrompt();
@@ -303,6 +346,9 @@ public class MainActivity extends Activity implements ConnectionController.Obser
         TextView intro = text("Open a project on your Linux machine. Editing, extensions and terminals use that remote workspace.", 15, SECONDARY);
         intro.setLineSpacing(dp(3), 1);
         body.addView(intro, spaced(8));
+        Button savedSsh = button("Connect to saved SSH host…", false);
+        savedSsh.setOnClickListener(view -> showSavedSshHosts());
+        body.addView(savedSsh, spaced(12));
 
         LinearLayout address = new LinearLayout(this);
         address.setOrientation(LinearLayout.HORIZONTAL);
@@ -443,6 +489,7 @@ public class MainActivity extends Activity implements ConnectionController.Obser
         }
         final ConnectionController.Ready selectedReady = ready;
         if (ready.localRuntime && ready == cachedLocalReady && localSurface != null) {
+            useWorkbenchKeyboard(true);
             active = ready; localMode = true; formOpen = false;
             formRevision++;
             bundled = localBundle; web = localWeb;
@@ -458,6 +505,7 @@ public class MainActivity extends Activity implements ConnectionController.Obser
             return;
         }
         if (!ready.localRuntime && web != null && web == localWeb) fileTransfers.invalidate(web);
+        useWorkbenchKeyboard(true);
         active = ready;
         localMode = ready.localRuntime;
         formOpen = false;
@@ -548,6 +596,7 @@ public class MainActivity extends Activity implements ConnectionController.Obser
                         || !active.origin.equals(origin) || !NativeSshBridge.matchesOrigin(url, origin)) return;
                 String path = Uri.parse(url).getPath();
                 if (path != null && !path.isEmpty() && !path.equals("/") && !path.equals("/index.html")) return;
+                if (failedWorkbenchLoads.contains(view)) return;
                 WorkbenchZoom.apply(view, WorkbenchZoom.load(MainActivity.this));
                 NativeSshBridge bridge = sshBridges.get(view);
                 if (bridge == null) {
@@ -558,6 +607,7 @@ public class MainActivity extends Activity implements ConnectionController.Obser
                 publishSshState();
             }
             @Override public void onPageStarted(WebView view, String url, android.graphics.Bitmap icon) {
+                failedWorkbenchLoads.remove(view);
                 cancelSshKey(view);
                 fileTransfers.invalidate(view);
                 // Even a same-origin workbench reload replaces its JS context.
@@ -565,8 +615,12 @@ public class MainActivity extends Activity implements ConnectionController.Obser
                 NativeSshBridge bridge = sshBridges.get(view); if (bridge != null) bridge.close();
             }
             @Override public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
-                if (request.isForMainFrame()) Toast.makeText(MainActivity.this,
-                        isLocal ? "The bundled editor could not load." : "Workbench connection interrupted. Use Disconnect to reconnect.", Toast.LENGTH_LONG).show();
+                if (request.isForMainFrame()) {
+                    failedWorkbenchLoads.add(view);
+                    if (!isLocal && view == web && activityResumed) connection.reconnect();
+                    Toast.makeText(MainActivity.this, isLocal ? "The bundled editor could not load."
+                            : "Workbench connection interrupted. Restoring SSH…", Toast.LENGTH_LONG).show();
+                }
             }
         });
         ((VstabApplication) getApplication()).registerWorkbench(windowId + (isLocal ? ":local" : ""), client);
@@ -699,6 +753,7 @@ public class MainActivity extends Activity implements ConnectionController.Obser
         if (!TermuxRuntimeHost.hasTermux(this)) {
             runtime.selectProvider(LinuxEnvironmentStore.BUNDLED); formOpen = false; openLocalWorkspace(); return;
         }
+        useWorkbenchKeyboard(false);
         active = null; localMode = true; formOpen = true; runtimeStatus = null;
         root.removeAllViews();
         LinearLayout body = new LinearLayout(this);
@@ -857,6 +912,7 @@ public class MainActivity extends Activity implements ConnectionController.Obser
     }
 
     private void showRuntimeState(String message, boolean failed) {
+        useWorkbenchKeyboard(false);
         clearRuntimeProgressViews();
         runtimeStateFailed = failed;
         active = null; localMode = true; formOpen = false; formRevision++;
@@ -869,6 +925,11 @@ public class MainActivity extends Activity implements ConnectionController.Obser
         TextView heading = text(failed ? "Couldn't open your workspace" : "Opening your workspace", 24, INK);
         heading.setTypeface(null, Typeface.BOLD);
         loading.addView(heading, width(-1));
+        if (!failed && !openingDocument && LinuxEnvironmentStore.BUNDLED.equals(runtime.selectedProvider())) {
+            TextView explanation = text("Many VStab features use Linux. We're preparing a minimal Debian environment for your local terminal, tools, and extensions.", 15, SECONDARY);
+            explanation.setLineSpacing(dp(3), 1);
+            loading.addView(explanation, spaced(12));
+        }
         LinearLayout phase = new LinearLayout(this);
         phase.setGravity(Gravity.CENTER_VERTICAL);
         runtimeStatus = text(message, 16, SECONDARY);
@@ -910,6 +971,8 @@ public class MainActivity extends Activity implements ConnectionController.Obser
         }
         Button ssh = button("Connect over SSH", false);
         ssh.setOnClickListener(view -> showConnect()); loading.addView(ssh, spaced(12));
+        Button savedSsh = button("Connect to saved SSH host…", false);
+        savedSsh.setOnClickListener(view -> showSavedSshHosts()); loading.addView(savedSsh, spaced(4));
         scroll.addView(loading, new ScrollView.LayoutParams(-1, -2));
         root.addView(scroll, new FrameLayout.LayoutParams(-1, -1));
         runtimeProgress = runtime.startupProgress();
@@ -917,6 +980,74 @@ public class MainActivity extends Activity implements ConnectionController.Obser
         renderRuntimeProgress(false);
         if (!failed) root.post(runtimeTicker);
         else updateRuntimeElapsedText();
+    }
+
+    private void showSavedSshHosts() {
+        try {
+            if (savedHosts == null) throw new java.io.IOException("SSH configuration is unavailable.");
+            java.util.List<SavedHostStore.Host> hosts = savedHosts.list();
+            if (hosts.isEmpty()) { showConnect(); return; }
+            // A user's remote choice owns the foreground from this point on.
+            // Linux may finish booting in the background while this chooser,
+            // a key-passphrase prompt or the SSH connection is still open.
+            clearRuntimeProgressViews();
+            formOpen = true; formRevision++;
+            String[] names = new String[hosts.size()];
+            for (int at = 0; at < hosts.size(); at++) {
+                SavedHostStore.Host selected = hosts.get(at);
+                names[at] = selected.label + "\n" + (selected.user.isEmpty() ? "" : selected.user + "@")
+                        + selected.host + (selected.port == 22 ? "" : ":" + selected.port);
+            }
+            new AlertDialog.Builder(this).setTitle("Saved SSH hosts")
+                    .setItems(names, (dialog, which) -> showSavedSshConnection(hosts.get(which)))
+                    .setPositiveButton("New connection", (dialog, which) -> showConnect())
+                    .setNegativeButton("Back to local workspace", (dialog, which) -> openLocalWorkspace())
+                    .setOnCancelListener(dialog -> openLocalWorkspace())
+                    .setOnKeyListener((dialog, code, event) -> {
+                        if (code != KeyEvent.KEYCODE_ESCAPE) return false;
+                        if (event.getAction() == KeyEvent.ACTION_UP && !event.isCanceled()) dialog.cancel();
+                        return true;
+                    }).show();
+        } catch (Exception error) { Toast.makeText(this, error.getMessage(), Toast.LENGTH_LONG).show(); }
+    }
+
+    private void showSavedSshConnection(SavedHostStore.Host selected) {
+        useWorkbenchKeyboard(false);
+        clearRuntimeProgressViews(); cancelSshPrompt();
+        active = null; localMode = false; formOpen = true; formRevision++;
+        if (web != null && web != localWeb) destroyWorkbench(web);
+        web = null;
+        root.removeAllViews();
+        ScrollView scroll = new ScrollView(this); scroll.setFillViewport(true); scroll.setBackgroundColor(BACKGROUND);
+        LinearLayout body = new LinearLayout(this); body.setOrientation(LinearLayout.VERTICAL);
+        constrainContentWidth(scroll, body, 28, 24);
+        scroll.addView(body, new ScrollView.LayoutParams(-1, -2));
+        root.addView(scroll, new FrameLayout.LayoutParams(-1, -1));
+        TextView title = text("Connect to " + selected.label, 24, INK);
+        title.setTypeface(null, Typeface.BOLD); body.addView(title, width(-1));
+        TextView endpoint = text(selected.user + "@" + selected.host
+                + (selected.port == 22 ? "" : ":" + selected.port), 16, INK);
+        body.addView(endpoint, spaced(12));
+        TextView note = text("Uses your saved SSH configuration. Local Linux can keep starting in the background.", 14, SECONDARY);
+        body.addView(note, spaced(12));
+        if (!selected.folder.isEmpty()) body.addView(text("Folder: " + selected.folder, 14, SECONDARY), spaced(12));
+        status = text("Ready to connect.", 14, SECONDARY); status.setId(R.id.connection_status);
+        status.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        body.addView(status, spaced(24));
+        progress = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        progress.setIndeterminate(true); progress.setVisibility(View.GONE);
+        body.addView(progress, new LinearLayout.LayoutParams(-1, dp(4)));
+        connect = button("Connect", true); connect.setId(R.id.connect);
+        connect.setOnClickListener(view -> promptSavedConnection(selected.id, false, selected.folder));
+        body.addView(connect, spaced(16));
+        Button other = button("Choose another SSH host…", false);
+        other.setOnClickListener(view -> {
+            if (connection.isBusy()) connection.disconnect();
+            showSavedSshHosts();
+        }); body.addView(other, spaced(8));
+        Button back = button("Back to local workspace", false);
+        back.setOnClickListener(view -> disconnectToLocal()); body.addView(back, spaced(8));
+        promptSavedConnection(selected.id, false, selected.folder);
     }
 
     private void clearRuntimeProgressViews() {
@@ -967,12 +1098,16 @@ public class MainActivity extends Activity implements ConnectionController.Obser
     }
 
     @Override public boolean dispatchKeyEvent(KeyEvent event) {
-        // Android falls back to Back for an unhandled physical Escape. Let
-        // Chromium deliver both halves to the focused workbench, then consume
-        // them even when the editor has nothing to dismiss.
-        if (event.getKeyCode() == KeyEvent.KEYCODE_ESCAPE && web != null && active != null
-                && !formOpen && web.isShown() && NativeSshBridge.matchesOrigin(web.getUrl(), active.origin)) {
-            web.dispatchKeyEvent(event);
+        // Escape belongs to the focused UI, never Android's Back/exit fallback.
+        // Keep consuming both halves during setup, native forms and navigation,
+        // including moments when the workbench no longer has a trusted URL.
+        if (event.getKeyCode() == KeyEvent.KEYCODE_ESCAPE) {
+            if (web != null && active != null && !formOpen && web.isShown()
+                    && NativeSshBridge.matchesOrigin(web.getUrl(), active.origin)) web.dispatchKeyEvent(event);
+            else if (!getWindow().superDispatchKeyEvent(event) && formOpen
+                    && event.getAction() == KeyEvent.ACTION_UP && !event.isCanceled()) {
+                if (connection.isBusy()) disconnectToLocal(); else openWorkbench(null);
+            }
             return true;
         }
         if (handleZoomKey(event)) return true;
@@ -1178,6 +1313,7 @@ public class MainActivity extends Activity implements ConnectionController.Obser
         JSONObject snapshot = savedHosts.config.readConfig().json(); snapshot.remove("content");
         JSONObject transport = new JSONObject().put("phase", sshPhase).put("profileId", sshProfileId)
                 .put("connectionId", sshConnectionId).put("message", sshMessage)
+                .put("configRevision", connection.configurationRevision())
                 .put("folder", current == null ? "" : current.folder).put("home", current == null ? "" : current.home);
         JSONObject state = new JSONObject().put("schema", 1).put("profiles", profiles).put("connection", transport).put("config", snapshot);
         if (active != null && active.localRuntime) state.put("developmentConnection", new JSONObject()
@@ -1267,6 +1403,9 @@ public class MainActivity extends Activity implements ConnectionController.Obser
                     JSONObject snapshot = savedHosts.config.writeConfig(params.getString("content"), params.getString("expectedRevision")).json();
                     success.accept(snapshot); publishConfig(); return;
                 }
+                case "ssh.showAddHost": {
+                    showSshHostDialog(source, success, failure); return;
+                }
                 case "ssh.addHost": {
                     SshConfigStore.Host added = savedHosts.config.addFromCommand(params.getString("command"), params.optString("alias", null));
                     success.accept(new JSONObject().put("profileId", added.id).put("state", sshState())); publishConfig(); return;
@@ -1276,8 +1415,18 @@ public class MainActivity extends Activity implements ConnectionController.Obser
                 case "ssh.connect": case "ssh.reconnect": {
                     String id = params.getString("profileId");
                     if (savedHosts.find(id) == null) { failure.accept(new NativeSshBridge.Failure("FileNotFound", "This SSH host was removed from config.")); return; }
+                    if (method.equals("ssh.reconnect") && params.has("configRevision")
+                            && !params.getString("configRevision").equals(savedHosts.config.readConfig().revision)) {
+                        failure.accept(new NativeSshBridge.Failure("SessionChanged", "SSH configuration changed. Choose Reconnect again to use the updated settings."));
+                        publishConfig(); return;
+                    }
                     success.accept(new JSONObject().put("accepted", true));
                     boolean reconnect = method.equals("ssh.reconnect");
+                    if (reconnect && active != null && !active.localRuntime && active.savedHostId.equals(id)
+                            && !connection.configurationRevision().isEmpty()
+                            && connection.configurationRevision().equals(savedHosts.config.readConfig().revision)) {
+                        postSshUi(source, connection::reconnect); return;
+                    }
                     String requestedFolder = params.optString("path", "");
                     postSshUi(source, () -> promptSavedConnection(id, reconnect, requestedFolder)); return;
                 }
@@ -1310,17 +1459,7 @@ public class MainActivity extends Activity implements ConnectionController.Obser
                 case "ssh.pickKey": case "ssh.importKey": {
                     String id = method.equals("ssh.importKey") ? params.getString("profileId") : null;
                     if (id != null && savedHosts.find(id) == null) { failure.accept(new NativeSshBridge.Failure("FileNotFound", "This SSH host was removed from config.")); return; }
-                    if (pendingSshKey != null) throw new IllegalArgumentException("Finish the current SSH key picker first.");
-                    PendingSshKey pending = new PendingSshKey();
-                    pending.profileId = id; pending.source = source; pending.success = success; pending.failure = failure;
-                    pending.timeout = () -> finishSshKey(pending, null, new NativeSshBridge.Failure("Cancelled", "Choose an SSH key again when you are ready."));
-                    pendingSshKey = pending;
-                    root.postDelayed(pending.timeout, 110000);
-                    try { startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT).setType("*/*")
-                            .addCategory(Intent.CATEGORY_OPENABLE).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION), PICK_HOST_KEY); }
-                    catch (ActivityNotFoundException unavailable) {
-                        finishSshKey(pending, null, new NativeSshBridge.Failure("Unavailable", "No Android document picker is available."));
-                    }
+                    pickSshKey(source, id, success, failure);
                     return;
                 }
                 case "app.about":
@@ -1438,10 +1577,14 @@ public class MainActivity extends Activity implements ConnectionController.Obser
         cancelSshPrompt();
         sshProfileId = profile.savedHostId; sshConnectionId = java.util.UUID.randomUUID().toString();
         setSshPhase(reconnect ? "reconnecting" : "connecting", "Connecting to " + profile.host + "…");
-        connection.connect(profile);
+        String configurationRevision = "";
+        try { if (savedHosts != null) configurationRevision = savedHosts.config.readConfig().revision; }
+        catch (java.io.IOException ignored) { /* Connecting is still possible; a retry must reread the configuration. */ }
+        connection.connect(profile, configurationRevision);
     }
 
     private void promptSavedConnection(String id, boolean reconnect, String requestedFolder) {
+        final int revision = formRevision;
         try {
             SavedHostStore.Host host = savedHosts.find(id);
             if (host == null) throw new java.io.IOException("This SSH host was removed from config.");
@@ -1455,23 +1598,34 @@ public class MainActivity extends Activity implements ConnectionController.Obser
                 throw new IllegalArgumentException("Use an absolute remote directory or ~/project.");
             java.util.List<Uri> keys = new java.util.ArrayList<>();
             java.util.List<String> methods = new java.util.ArrayList<>();
+            java.util.List<String> unavailableKeys = new java.util.ArrayList<>();
             String preferred = host.configured.preferredAuthentications;
             boolean publicKeyAllowed = preferred.isEmpty() || java.util.Arrays.asList(preferred.split(",")).contains("publickey");
             if (publicKeyAllowed && host.key != null) { keys.add(host.key); methods.add("Imported SSH key"); }
             for (String identity : publicKeyAllowed ? host.configured.identityPaths : java.util.Collections.<String>emptyList()) {
                 try { keys.add(NativeSshKeys.resolve(this, identity, host.configured)); methods.add("SSH key: " + identity); }
-                catch (java.io.IOException ignored) { /* Missing keys remain visible in config; password may still be allowed. */ }
+                catch (java.io.IOException error) { unavailableKeys.add(identity); }
             }
+            if (publicKeyAllowed && !host.configured.identityFilesSpecified && host.key == null) {
+                for (String name : new String[]{"id_ed25519", "id_ecdsa", "id_rsa"}) {
+                    try { keys.add(NativeSshKeys.resolve(this, "~/.ssh/" + name, host.configured)); methods.add("SSH key: ~/.ssh/" + name); }
+                    catch (java.io.IOException ignored) { /* Standard identities are optional, as in OpenSSH. */ }
+                }
+            }
+            int identityCount = keys.size();
             boolean passwordAllowed = preferred.isEmpty() || java.util.Arrays.asList(preferred.split(",")).contains("password");
             if (passwordAllowed) { keys.add(null); methods.add("Password"); }
-            if (methods.isEmpty()) throw new java.io.IOException("No readable IdentityFile is available. Import a key or correct its path in SSH config.");
-            if (keys.get(0) != null && !NativeSshKeys.isEncrypted(this, keys.get(0))) {
+            if (methods.isEmpty()) throw new java.io.IOException("No readable IdentityFile is available"
+                    + (unavailableKeys.isEmpty() ? "." : ": " + String.join(", ", unavailableKeys) + ".")
+                    + " Import a key or correct its path in SSH config.");
+            if (identityCount == 1 && unavailableKeys.isEmpty() && !NativeSshKeys.isEncrypted(this, keys.get(0))) {
                 ConnectionController.Profile profile = new ConnectionController.Profile(host.host, host.port, host.user,
                         "", selectedFolder, keys.get(0), "", host.id);
                 passwordFallbackHost = host; passwordFallbackFolder = selectedFolder; passwordFallbackAllowed = passwordAllowed;
-                clearRemoteCookies(() -> beginConnection(profile, reconnect)); return;
+                connectSavedProfile(profile, reconnect, revision); return;
             }
-            if (promptDesktopAuthentication(host, keys.get(0), reconnect, selectedFolder, passwordAllowed)) return;
+            if (identityCount <= 1 && unavailableKeys.isEmpty()
+                    && promptDesktopAuthentication(host, keys.get(0), reconnect, selectedFolder, passwordAllowed)) return;
             LinearLayout body = new LinearLayout(this); body.setOrientation(LinearLayout.VERTICAL); body.setPadding(dp(24), dp(8), dp(24), 0);
             Spinner choice = new Spinner(this);
             ArrayAdapter<String> adapter = new ArrayAdapter<>(this, android.R.layout.simple_spinner_item, methods);
@@ -1479,7 +1633,9 @@ public class MainActivity extends Activity implements ConnectionController.Obser
             choice.setContentDescription("SSH authentication method"); body.addView(choice, width(-1));
             EditText secret = input("Password or key passphrase", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD, R.id.password);
             secret.setContentDescription("SSH password or private key passphrase"); body.addView(secret, spaced(12));
-            TextView explanation = text("Passwords and key passphrases stay on this device for this connection and are never saved.", 13, SECONDARY);
+            TextView explanation = text((unavailableKeys.isEmpty() ? "" : "Unavailable IdentityFile: "
+                    + String.join(", ", unavailableKeys) + ". Choose another method or correct its path in SSH config.\n\n")
+                    + "Passwords and key passphrases stay on this device for this connection and are never saved.", 13, SECONDARY);
             body.addView(explanation, spaced(12));
             choice.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
                 @Override public void onItemSelected(AdapterView<?> parent, View view, int position, long itemId) {
@@ -1487,17 +1643,43 @@ public class MainActivity extends Activity implements ConnectionController.Obser
                 }
                 @Override public void onNothingSelected(AdapterView<?> parent) { }
             });
-            new AlertDialog.Builder(this).setTitle("Connect to " + host.label).setView(body)
+            AlertDialog authentication = new AlertDialog.Builder(this).setTitle("Connect to " + host.label).setView(body)
                     .setNegativeButton("Cancel", (dialog, which) -> secret.setText(""))
                     .setPositiveButton("Connect", (dialog, which) -> {
+                        if (revision != formRevision || isFinishing() || isDestroyed()) { secret.setText(""); return; }
                         Uri selected = keys.get(choice.getSelectedItemPosition()); String supplied = secret.getText().toString(); secret.setText("");
                         ConnectionController.Profile profile = new ConnectionController.Profile(host.host, host.port, host.user,
                                 selected == null ? supplied : "", selectedFolder, selected, selected == null ? "" : supplied, host.id);
                         passwordFallbackHost = host; passwordFallbackFolder = selectedFolder;
                         passwordFallbackAllowed = selected != null && passwordAllowed;
-                        clearRemoteCookies(() -> beginConnection(profile, reconnect));
-                    }).setOnCancelListener(dialog -> secret.setText("")).show();
+                        connectSavedProfile(profile, reconnect, revision);
+                    }).setOnCancelListener(dialog -> secret.setText(""))
+                    .setOnKeyListener((dialog, code, event) -> {
+                        if (code != KeyEvent.KEYCODE_ESCAPE) return false;
+                        if (event.getAction() == KeyEvent.ACTION_UP && !event.isCanceled()) dialog.cancel();
+                        return true;
+                    }).create();
+            authentication.setOnShowListener(dialog -> {
+                if (authentication.getWindow() != null) {
+                    // Native authentication owns a separate window. It remains
+                    // editable even when invoked above a hardware-only WebView.
+                    authentication.getWindow().clearFlags(WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM);
+                    authentication.getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
+                }
+                secret.requestFocus();
+            });
+            authentication.setOnDismissListener(dialog -> secret.setText(""));
+            authentication.show();
         } catch (Exception error) { Toast.makeText(this, error.getMessage(), Toast.LENGTH_LONG).show(); }
+    }
+
+    private void connectSavedProfile(ConnectionController.Profile profile, boolean reconnect, int revision) {
+        clearRemoteCookies(() -> {
+            // CookieManager completes asynchronously. Back, another host or a
+            // different workspace invalidates the request before any socket
+            // opens, just as it does for the editable native connection form.
+            if (revision == formRevision && !isFinishing() && !isDestroyed()) beginConnection(profile, reconnect);
+        });
     }
 
     private void disconnectToLocal() {
@@ -1510,6 +1692,7 @@ public class MainActivity extends Activity implements ConnectionController.Obser
     }
 
     private void destroyWorkbench(WebView target) {
+        failedWorkbenchLoads.remove(target);
         cancelSshKey(target);
         if (pendingAndroidStorage != null && pendingAndroidStorage.source == target) cancelAndroidStorageRequest();
         AuthCallbackServer callbacks = authCallbacks.remove(target);
@@ -1552,6 +1735,7 @@ public class MainActivity extends Activity implements ConnectionController.Obser
     }
 
     private boolean promptDesktopAuthentication(SavedHostStore.Host host, Uri identity, boolean reconnect, String folder, boolean passwordAllowed) throws Exception {
+        final int revision = formRevision;
         String previousId = sshConnectionId;
         sshConnectionId = java.util.UUID.randomUUID().toString();
         sshProfileId = host.id;
@@ -1560,12 +1744,13 @@ public class MainActivity extends Activity implements ConnectionController.Obser
                 .put("message", identity == null ? "SSH password for " + host.user + "@" + host.host : "SSH key passphrase (leave empty for an unencrypted key)")
                 .put("detail", "This credential is used for this connection only and is never saved.");
         boolean displayed = requestSshPrompt(prompt, response -> {
+            if (revision != formRevision || isFinishing() || isDestroyed()) return;
             if (response.optBoolean("cancelled")) { sshConnectionId = previousId; restoreSshConnectionState(); return; }
             String secret = response.optString("value", "");
             ConnectionController.Profile profile = new ConnectionController.Profile(host.host, host.port, host.user,
                     identity == null ? secret : "", folder, identity, identity == null ? "" : secret, host.id);
             passwordFallbackHost = host; passwordFallbackFolder = folder; passwordFallbackAllowed = identity != null && passwordAllowed;
-            clearRemoteCookies(() -> beginConnection(profile, reconnect));
+            connectSavedProfile(profile, reconnect, revision);
         });
         if (displayed) setSshPhase("authenticating", "Waiting for SSH credentials for " + host.label + "…");
         else { sshConnectionId = previousId; restoreSshConnectionState(); }
@@ -1634,6 +1819,32 @@ public class MainActivity extends Activity implements ConnectionController.Obser
         catch (Exception error) { Toast.makeText(this, error.getMessage(), Toast.LENGTH_LONG).show(); }
         setSshPhase("connected", "Connected to " + ready.host); openWorkbench(ready);
     }
+    @Override public void onRecovered(ConnectionController.Ready ready) {
+        final WebView restored = web;
+        if (restored == null || active == null || active.localRuntime || formOpen
+                || !active.origin.equals(ready.origin) || connection.current() != ready) return;
+        active = ready;
+        AtomicInteger pending = new AtomicInteger(ready.cookies.size());
+        java.util.concurrent.atomic.AtomicBoolean authenticatedCookies = new java.util.concurrent.atomic.AtomicBoolean(true);
+        Runnable authenticated = () -> {
+            if (web != restored || active != ready || connection.current() != ready) return;
+            if (!authenticatedCookies.get()) {
+                setSshPhase("error", "Android could not authenticate the restored SSH workspace. Reconnect to retry.");
+                return;
+            }
+            CookieManager.getInstance().flush();
+            setSshPhase("connected", "Connected to " + ready.host);
+            // A live document keeps its models and unsaved edits. Only replace
+            // Chromium's failed-navigation page, which has no editor to retain.
+            if (failedWorkbenchLoads.remove(restored)) restored.loadUrl(ready.url);
+            else restored.evaluateJavascript("window.dispatchEvent(new Event('online'));", null);
+        };
+        if (ready.cookies.isEmpty()) authenticated.run();
+        else for (String cookie : ready.cookies) CookieManager.getInstance().setCookie(ready.origin, cookie, accepted -> {
+            if (!accepted) authenticatedCookies.set(false);
+            if (pending.decrementAndGet() == 0) authenticated.run();
+        });
+    }
     @Override public void onFailure(String message) {
         setSshPhase("error", message); onStatus(message, false);
         if (passwordFallbackAllowed && message.contains("SSH authentication failed") && passwordFallbackHost != null) {
@@ -1641,7 +1852,7 @@ public class MainActivity extends Activity implements ConnectionController.Obser
             try { if (promptDesktopAuthentication(passwordFallbackHost, null, false, passwordFallbackFolder, false)) return; }
             catch (Exception ignored) { }
         }
-        if (!formOpen) Toast.makeText(this, message, Toast.LENGTH_LONG).show();
+        if (!formOpen && (active == null || active.localRuntime)) Toast.makeText(this, message, Toast.LENGTH_LONG).show();
     }
 
     @Override public void onLocalRuntimeStatus(String message) {
@@ -1686,17 +1897,13 @@ public class MainActivity extends Activity implements ConnectionController.Obser
         if (formOpen) {
             if (connection.isBusy()) disconnectToLocal(); else openWorkbench(null);
         } else if (active != null && !active.localRuntime) confirmDisconnect();
-        else if (runtime.current() != null || runtime.isStarting()) {
-            new AlertDialog.Builder(this).setTitle("Local workspace")
-                    .setMessage("Keep Linux running in the background, or stop it and end its running commands. Save your files before stopping.")
-                    .setNegativeButton("Cancel", null)
-                    .setPositiveButton("Keep running", (dialog, which) -> finish())
-                    .setNeutralButton("Stop Linux", (dialog, which) -> startService(new Intent(this, LocalRuntimeService.class)
-                            .setAction("app.vstab.STOP_LOCAL_RUNTIME"))).show();
-        } else finish();
+        else finish();
     }
 
     @Override protected void onDestroy() {
+        activityResumed = false;
+        if (root != null) root.removeCallbacks(connectionRecovery);
+        if (sshHostDialog != null) sshHostDialog.cancel();
         if (pendingSshKey != null) finishSshKey(pendingSshKey, null,
                 new NativeSshBridge.Failure("Cancelled", "The SSH window was closed."));
         cancelAndroidStorageRequest();
@@ -1726,6 +1933,9 @@ public class MainActivity extends Activity implements ConnectionController.Obser
     }
 
     @Override protected void onPause() {
+        activityResumed = false;
+        if (root != null) root.removeCallbacks(connectionRecovery);
+        if (web != null) web.onPause();
         if (pendingAndroidStorage != null && pendingAndroidStorage.waitingForSettings)
             pendingAndroidStorage.leftForSettings = true;
         cancelSshPrompt();
@@ -1734,10 +1944,19 @@ public class MainActivity extends Activity implements ConnectionController.Obser
 
     @Override protected void onResume() {
         super.onResume();
+        activityResumed = true;
+        if (web != null) web.onResume();
+        scheduleConnectionRecovery();
         if (runtime != null) runtime.refreshAndroidStorage(ignored -> { }, ignored -> { });
         PendingAndroidStorage pending = pendingAndroidStorage;
         if (pending != null && pending.waitingForSettings && pending.leftForSettings)
             completeAndroidStoragePermission(pending);
+    }
+
+    private void scheduleConnectionRecovery() {
+        if (!activityResumed || root == null) return;
+        root.removeCallbacks(connectionRecovery);
+        root.post(connectionRecovery);
     }
 
     private void requestAndroidStorage(WebView source, Consumer<JSONObject> success,
@@ -1819,6 +2038,60 @@ public class MainActivity extends Activity implements ConnectionController.Obser
                 new NativeSshBridge.Failure("Cancelled", "Android storage connection was cancelled."));
     }
 
+    private void showSshHostDialog(WebView source, Consumer<JSONObject> success,
+                                   Consumer<NativeSshBridge.Failure> failure) {
+        if (sshHostDialog != null) { failure.accept(new NativeSshBridge.Failure("Unavailable", "Finish the current SSH host form first.")); return; }
+        sshHostDialogSource = source;
+        sshHostDialog = new SshHostDialog(this,
+                (selected, failed) -> pickSshKey(source, null,
+                        result -> selected.accept(result.optString("identityFile")),
+                        error -> failed.accept(error.code.equals("Cancelled") ? "" : error.message)),
+                result -> {
+                    if (source != web || isFinishing() || isDestroyed()) {
+                        throw new IllegalArgumentException("The SSH window changed. Close this form and try again.");
+                    }
+                    try {
+                        SshConfigStore.Host added = savedHosts.config.addFromCommand(result.getString("command"));
+                        JSONObject response = new JSONObject().put("profileId", added.id).put("state", sshState());
+                        clearSshHostDialog();
+                        success.accept(response);
+                        publishConfig();
+                    } catch (Exception error) {
+                        throw new IllegalArgumentException(error.getMessage() == null ? "The SSH host could not be saved. Try again." : error.getMessage());
+                    }
+                },
+                () -> {
+                    clearSshHostDialog();
+                    if (pendingSshKey != null && pendingSshKey.source == source) finishSshKey(pendingSshKey, null,
+                            new NativeSshBridge.Failure("Cancelled", "The SSH host form was cancelled."));
+                    failure.accept(new NativeSshBridge.Failure("Cancelled", "The SSH host form was cancelled."));
+                });
+        sshHostDialogTimeout = () -> { if (sshHostDialog != null) sshHostDialog.cancel(); };
+        root.postDelayed(sshHostDialogTimeout, 29 * 60 * 1000);
+        try { sshHostDialog.show(); }
+        catch (RuntimeException error) { clearSshHostDialog(); throw error; }
+    }
+
+    private void clearSshHostDialog() {
+        if (sshHostDialogTimeout != null) root.removeCallbacks(sshHostDialogTimeout);
+        sshHostDialog = null; sshHostDialogSource = null; sshHostDialogTimeout = null;
+    }
+
+    private void pickSshKey(WebView source, String profileId, Consumer<JSONObject> success,
+                            Consumer<NativeSshBridge.Failure> failure) {
+        if (pendingSshKey != null) { failure.accept(new NativeSshBridge.Failure("Unavailable", "Finish the current SSH key picker first.")); return; }
+        PendingSshKey pending = new PendingSshKey();
+        pending.profileId = profileId; pending.source = source; pending.success = success; pending.failure = failure;
+        pending.timeout = () -> finishSshKey(pending, null, new NativeSshBridge.Failure("Cancelled", "Choose an SSH key again when you are ready."));
+        pendingSshKey = pending;
+        root.postDelayed(pending.timeout, 110000);
+        try { startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT).setType("*/*")
+                .addCategory(Intent.CATEGORY_OPENABLE).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION), PICK_HOST_KEY); }
+        catch (ActivityNotFoundException unavailable) {
+            finishSshKey(pending, null, new NativeSshBridge.Failure("Unavailable", "No Android document picker is available."));
+        }
+    }
+
     private void finishSshKey(PendingSshKey pending, JSONObject result, NativeSshBridge.Failure failure) {
         if (pendingSshKey != pending) return;
         pendingSshKey = null;
@@ -1827,6 +2100,7 @@ public class MainActivity extends Activity implements ConnectionController.Obser
     }
 
     private void cancelSshKey(WebView source) {
+        if (sshHostDialog != null && sshHostDialogSource == source) sshHostDialog.cancel();
         if (pendingSshKey != null && pendingSshKey.source == source) finishSshKey(pendingSshKey, null,
                 new NativeSshBridge.Failure("Cancelled", "The SSH window changed. Choose the key again."));
     }
@@ -1844,9 +2118,9 @@ public class MainActivity extends Activity implements ConnectionController.Obser
     }
     private EditText input(String hint, int type, int id) {
         EditText input = new EditText(this);
-        input.setId(id); input.setHint(hint); input.setInputType(type);
+        input.setId(id); input.setHint(hint); input.setSingleLine(true); input.setInputType(type);
         input.setTextSize(16); input.setTextColor(INK); input.setHintTextColor(SECONDARY);
-        input.setSingleLine(true); input.setMinHeight(dp(48));
+        input.setMinHeight(dp(48));
         input.setPadding(dp(12), dp(10), dp(12), dp(10));
         GradientDrawable outline = new GradientDrawable();
         outline.setColor(SURFACE); outline.setCornerRadius(dp(6)); outline.setStroke(dp(1), Color.rgb(85, 85, 85));

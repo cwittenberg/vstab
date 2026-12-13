@@ -139,4 +139,47 @@ public final class SshPortForwardsTest {
             assertSame(http, registry.forward("localhost", 80, 80));
         }
     }
+
+    @Test public void recoveryRebindsTheSameListenersWithoutChangingExistingHandles() throws Exception {
+        try (SocketTransport original = new SocketTransport(); SocketTransport restored = new SocketTransport()) {
+            SshPortForwards registry = new SshPortForwards("127.0.0.21", original);
+            SshPortForwards.Forward first = registry.forward("localhost", 3000, 0);
+            SshPortForwards.Forward second = registry.forward("localhost", 3001, 0);
+            original.close();
+            registry.rebind(restored);
+            assertSame(first, registry.list().get(0)); assertSame(second, registry.list().get(1));
+            assertTrue(restored.sockets.containsKey(first.localPort));
+            assertTrue(restored.sockets.containsKey(second.localPort));
+            assertEquals("127.0.0.1:3000", restored.targets.get(0));
+            assertTrue(registry.close(first.id, first.connectionId));
+        }
+    }
+
+    @Test public void partialRecoveryRollsBackItsListenersAndRetainsHandlesForTheNextRetry() throws Exception {
+        try (SocketTransport original = new SocketTransport(); SocketTransport restored = new SocketTransport()) {
+            SshPortForwards registry = new SshPortForwards("127.0.0.21", original);
+            SshPortForwards.Forward first = registry.forward("localhost", 3000, 0);
+            SshPortForwards.Forward second = registry.forward("localhost", 3001, 0);
+            original.close();
+            try (ServerSocket occupied = new ServerSocket(second.localPort, 1, InetAddress.getByName("127.0.0.21"))) {
+                assertThrows(java.net.BindException.class, () -> registry.rebind(restored));
+                assertTrue("A partial recovery leaked a listener", restored.sockets.isEmpty());
+            }
+            registry.rebind(restored);
+            assertEquals(2, registry.list().size());
+            assertSame(first, registry.list().get(0));
+            assertTrue(registry.close(second.id, second.connectionId));
+        }
+    }
+
+    @Test public void cancellationDuringRecoveryRevokesTheJustReboundListener() throws Exception {
+        try (SocketTransport original = new SocketTransport(); SocketTransport restored = new SocketTransport()) {
+            SshPortForwards registry = new SshPortForwards("127.0.0.21", original);
+            registry.forward("localhost", 3000, 0); original.close();
+            restored.afterBind = registry::invalidate;
+            assertThrows(IllegalStateException.class, () -> registry.rebind(restored));
+            assertTrue(restored.sockets.isEmpty());
+            assertThrows(IllegalStateException.class, () -> registry.rebind(restored));
+        }
+    }
 }

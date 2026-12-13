@@ -15,8 +15,12 @@ async function command(c, label) {
   await c.key('Escape', 'Escape', 27);
   await c.key('P', 'KeyP', 80, 10);
   await c.waitFor('document.querySelector(".quick-input-widget input")?.value === ">" && document.querySelector(".quick-input-widget").offsetHeight > 0');
-  await delay(200); await c.click('.quick-input-widget input');
+  // The shortcut already focuses its input. Clicking during Android's IME
+  // resize can land on the toolbar after the viewport shifts.
+  await c.waitFor('document.activeElement?.matches(".quick-input-widget input")');
+  await delay(600);
   await typeKeys(c, label);
+  await c.waitFor(`document.querySelector('.quick-input-widget input')?.value === ${JSON.stringify('>' + label)}`);
   await c.waitFor(`[...document.querySelectorAll('.quick-input-widget .label-name')].some(e => e.textContent.trim() === ${JSON.stringify(label)})`);
   await c.clickText(label, '.quick-input-widget .label-name');
 }

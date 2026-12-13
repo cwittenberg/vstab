@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Give the Android workbench a File close action and omit its obsolete server stop item."""
+"""Give Android a File close action and omit inapplicable server session actions."""
 import hashlib
 from pathlib import Path
 import re
 
-START = '/*vstab-workbench-window-menu-v1:'
+START = '/*vstab-workbench-window-menu-v2:'
 END = '/*vstab-workbench-window-menu-end*/'
 BOOTSTRAP = re.compile(r'if\(!\w+\|\|!\w+\)throw new Error\("Missing web configuration element"\);')
 
@@ -37,6 +37,10 @@ def patch(source):
             'if(globalThis.__vstabControlOptions?.messagePorts?.has("vstab.android-controls")){'
             f'const vstabMenuItems={registry}.getMenuItems;'
             f'{registry}.getMenuItems=function(menu){{return vstabMenuItems.call(this,menu).filter(item=>{{'
+            # Filter by command identity so translated and late code-server
+            # contributions cannot reintroduce logout. Account sign-out
+            # commands belong to their providers and remain available.
+            'if(item.command?.id==="code-server.logout")return false;'
             'const title=item.command?.title;'
             'return ![title,title?.value,title?.original].some(value=>typeof value==="string"&&'
             '/^(?:stop|close) (?:vs ?code|visual studio(?: code)?) server(?:\\.{3}|…)?$/i'

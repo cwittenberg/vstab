@@ -242,6 +242,10 @@ def main():
         zoom_menu_patch = runpy.run_path(str(root / 'workbench/local/patch-zoom-menu.py'))['patch_file'](workbench_js)
         menu_stability_patch = runpy.run_path(str(root / 'workbench/local/patch-menu-stability.py'))['patch_file'](workbench_js)
         window_menu_patch = runpy.run_path(str(root / 'workbench/local/patch-window-menu.py'))['patch_file'](workbench_js)
+        quick_input_dismissal_patch = runpy.run_path(str(root / 'workbench/local/patch-quick-input-dismissal.py'))['patch_file'](workbench_js)
+        patch_terminal_input = runpy.run_path(str(root / 'workbench/local/patch-xterm-android-input.py'))['patch_file']
+        terminal_input_patches = [patch_terminal_input(stage / 'static/node_modules/@xterm/xterm/lib' / name)
+                                  for name in ['xterm.js', 'xterm.mjs']]
         # Rich browser builtin outputs are produced from the exact official
         # source commit by prepare-web-extensions.sh, independently of the
         # matched core client/agent binaries.
@@ -289,7 +293,9 @@ def main():
             'productConfiguration': {
                 'codeServerVersion': spec['codeServerVersion'],
                 'nameShort': 'vstab', 'nameLong': 'vstab',
-                'rootEndpoint': '.', 'logoutEndpoint': './logout',
+                # Android owns SSH authentication and disconnection. A
+                # code-server logout URL has no useful session to end here.
+                'rootEndpoint': '.',
                 'proxyEndpointTemplate': './proxy/{{port}}/',
                 'enableTelemetry': False, 'embedderIdentifier': 'vstab-android',
                 'extensionsGallery': {
@@ -334,6 +340,8 @@ def main():
             'zoomMenuPatch': zoom_menu_patch,
             'menuStabilityPatch': menu_stability_patch,
             'windowMenuPatch': window_menu_patch,
+            'quickInputDismissalPatch': quick_input_dismissal_patch,
+            'terminalInputPatches': terminal_input_patches,
             'officialWebExtensionsBuild': web_build_provenance,
             'controlsRuntimeFiles': controls_files,
             'userDataPathRule': 'ready.home + /.local/share/vstab/user-data',

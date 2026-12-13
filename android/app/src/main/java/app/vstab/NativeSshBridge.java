@@ -32,7 +32,7 @@ final class NativeSshBridge {
     private static final int MAX_PENDING = 64;
     private static final long MAX_SAFE_ID = 9007199254740991L;
     private static final Set<String> METHODS = new HashSet<>(Arrays.asList(
-            "ssh.getState", "ssh.readConfig", "ssh.writeConfig", "ssh.addHost", "ssh.removeHost",
+            "ssh.getState", "ssh.readConfig", "ssh.writeConfig", "ssh.addHost", "ssh.showAddHost", "ssh.removeHost",
             "ssh.connect", "ssh.disconnect", "ssh.reconnect", "ssh.recordWorkspace",
             "ssh.importKey", "ssh.pickKey", "ssh.respondPrompt", "workspace.local", "app.about", "window.new", "window.zoom", "window.close",
             "tunnels.forward", "tunnels.close", "tunnels.list",
@@ -96,7 +96,8 @@ final class NativeSshBridge {
                             new Failure("Unavailable", "The native SSH operation timed out."));
                     pending.put(id, timeout);
                     // Choosing a destination can take longer than a data RPC.
-                    main.postDelayed(timeout, method.equals("files.downloadFinish") ? 30 * 60 * 1000 : 120000);
+                    main.postDelayed(timeout, method.equals("files.downloadFinish") || method.equals("ssh.showAddHost")
+                            ? 30 * 60 * 1000 : 120000);
                     try { handler.request(method, params,
                             result -> finish(endpoint, current, id, result, null),
                             failure -> finish(endpoint, current, id, null, failure == null

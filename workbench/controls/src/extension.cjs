@@ -145,9 +145,8 @@ function activate(context) {
   }
   async function addHost() {
     if (!await saveDirtyConfig()) return;
-    const params = await collectSshHost(vscode, native);
-    if (!params) return;
-    await saveAddedHost(params);
+    const result = await collectSshHost(vscode, native);
+    if (result) await hostAdded(result);
   }
   async function addHostFromCommand() {
     if (!await saveDirtyConfig()) return;
@@ -157,7 +156,10 @@ function activate(context) {
     await saveAddedHost({command});
   }
   async function saveAddedHost(params) {
-    const result = await native.request('ssh.addHost', params); update(result.state); await refresh();
+    await hostAdded(await native.request('ssh.addHost', params));
+  }
+  async function hostAdded(result) {
+    update(result.state); await refresh();
     const choice = await vscode.window.showInformationMessage('SSH host added to ~/.ssh/config.', 'Connect', 'Open Config');
     if (choice === 'Connect') await connect(result.profileId); if (choice === 'Open Config') await openConfig(result.profileId);
   }
@@ -207,7 +209,10 @@ function activate(context) {
       if (await vscode.window.showWarningMessage(`Remove SSH host “${profile.alias}” from ~/.ssh/config?`, {modal: true}, 'Remove') === 'Remove') { update(await native.request('ssh.removeHost', {profileId: profile.id})); await refresh(); } },
     'vstab.ssh.reconnect': async value => {
       const profile = await chooseHost(value), folder = vscode.workspace.workspaceFolders?.[0]?.uri;
-      if (profile && await closeDirtyEditors()) await native.request('ssh.reconnect', {profileId: profile.id,
+      const restoringCurrent = remoteWindow && profile?.id === state.connection.profileId
+        && !!state.connection.configRevision && state.connection.configRevision === state.config?.revision;
+      if (profile && (restoringCurrent || await closeDirtyEditors())) await native.request('ssh.reconnect', {profileId: profile.id,
+        ...(restoringCurrent ? {configRevision: state.connection.configRevision} : {}),
         ...(remoteWindow && folder?.scheme === 'vscode-remote' ? {path: folder.path} : {})});
     },
     'vstab.ssh.disconnect': async () => { if (await closeDirtyEditors()) await native.request('ssh.disconnect'); },

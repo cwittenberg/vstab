@@ -30,7 +30,9 @@ final class SavedHostStore {
             this.port = configured.port; this.user = configured.user;
             this.folder = overlay.optString("folder", "");
             String uri = overlay.optString("keyUri", "");
-            this.key = uri.isEmpty() ? null : Uri.parse(uri);
+            // The config is authoritative after a user adds/edits IdentityFile.
+            // A migrated document URI must never shadow the configured key.
+            this.key = configured.identityFilesSpecified || uri.isEmpty() ? null : Uri.parse(uri);
             this.useKey = key != null || !configured.identityPaths.isEmpty()
                     || "publickey".equals(configured.preferredAuthentications);
             this.lastConnected = overlay.optLong("lastConnected");
